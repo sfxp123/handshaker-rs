@@ -1,0 +1,13 @@
+/target/
+/dist/
+
+# Third-party binaries fetched at build time by scripts/fetch-vendor.ps1 (never commit binaries)
+/vendor/platform-tools/
+/vendor/scrcpy-server-v5.2
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+*.user
+.vscode/
+.idea/

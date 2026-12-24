@@ -1,0 +1,92 @@
+name: build-windows
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WINLIBS_URL: https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip
+  WINLIBS_SHA256: 3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Setup pinned winlibs MinGW (GCC 16.2 UCRT + NASM)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP "winlibs.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "winlibs-mingw"
+          curl.exe -L --fail --retry 3 -o $zip $env:WINLIBS_URL
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:WINLIBS_SHA256) { throw "winlibs SHA-256 mismatch: $hash" }
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          tar.exe -xf $zip -C $dest
+          $bin = Join-Path $dest "mingw64\bin"
+          if (-not (Test-Path "$bin\g++.exe")) { throw "g++.exe missing in $bin" }
+          Add-Content $env:GITHUB_PATH $bin
+          Add-Content $env:GITHUB_ENV "WINDRES=$bin\windres.exe"
+          Add-Content $env:GITHUB_ENV "MINGW_BIN=$bin"
+          & "$bin\g++.exe" --version | Select-Object -First 1
+
+      - name: Fetch pinned vendor binaries (platform-tools + scrcpy-server)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-vendor.ps1
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --target x86_64-pc-windows-gnu
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Package portable zip
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -MingwBin $env:MINGW_BIN
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HandShakerRust-win64-portable
+          path: dist/HandShakerRust-win64.zip
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          ### HandShaker Rust $env:GITHUB_REF_NAME
+
+          纯 Rust 实现的类 HandShaker 手机助手：**手机端零安装 APK**，ADB 文件管理 + 自研 scrcpy 5.2 协议投屏与操控。
+
+          **使用方式**
+          1. 下载并解压下方 ``HandShakerRust-win64.zip``（保留目录内 3 个 MinGW 运行库 DLL）。
+          2. 手机开启 USB 调试（或无线 ADB）并允许这台电脑连接。
+          3. 双击 ``HandShakerRust.exe``。若出现 SmartScreen 提示，点击「更多信息」→「仍要运行」。
+
+          **说明**
+          - 软件内全部图标均为原创生成，非官方客户端，与 Smartisan 无关。
+          - Android 锁屏安全策略可能拦截锁屏界面的触控注入，请先解锁手机再操控。
+          - 构建环境：Rust ``x86_64-pc-windows-gnu`` + 固定 SHA-256 校验的 winlibs MinGW GCC 16.2 UCRT、官方 platform-tools 37.0.4 与 scrcpy-server 5.2。
+          "@
+          gh release create $env:GITHUB_REF_NAME "dist/HandShakerRust-win64.zip#HandShakerRust-win64.zip" `
+            --title "HandShaker Rust $env:GITHUB_REF_NAME" `
+            --notes $notes
