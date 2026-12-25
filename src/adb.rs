@@ -350,6 +350,136 @@ impl Runtime {
             .unwrap_or_else(|| "file".into());
         run_transfer_command(cmd, &label, None, None, &AtomicBool::new(false))
     }
+
+    /// Copy (`cut = false`) or move (`cut = true`) files/folders into `target_dir` on the phone
+    /// itself using `cp -r` / `mv` (no data pulled to PC), renaming duplicates automatically
+    /// instead of overwriting and refusing to nest a folder into itself.
+    pub fn paste_files(&self, serial: &str, sources: &[RemoteFile], target_dir: &str, cut: bool) -> Result<(usize, usize)> {
+        let target_clean = target_dir.trim_end_matches('/');
+        let target_clean = if target_clean.is_empty() { "/" } else { target_clean };
+        let src_paths: Vec<String> = sources.iter().map(|f| f.path.clone()).collect();
+        let eligible: Vec<&RemoteFile> = sources
+            .iter()
+            .filter(|f| {
+                if !f.is_dir {
+                    return true;
+                }
+                is_valid_paste_target(&[f.path.clone()], target_clean)
+            })
+            .collect();
+        if eligible.is_empty() {
+            bail!("不能把文件夹移动或复制到它自己或其子文件夹内");
+        }
+
+        let _ = self.shell_raw(serial, &format!("mkdir -p {}", sh_quote(target_clean)));
+        let existing = self
+            .list_dir(serial, target_clean)
+            .map(|v| v.into_iter().map(|f| f.name).collect::<std::collections::HashSet<String>>())
+            .unwrap_or_default();
+        let mut used = existing;
+        let mut plan: Vec<(String, String, bool)> = Vec::new();
+        for f in &eligible {
+            let uniq = unique_dest_name(&mut used, &f.name);
+            let dst = join_remote_path(target_clean, &uniq);
+            let is_same = f.path == dst || parent_path_of(&f.path) == target_clean && uniq == f.name;
+            if is_same {
+                continue;
+            }
+            plan.push((f.path.clone(), dst, f.is_dir));
+        }
+        if plan.is_empty() {
+            bail!("源位置与目标位置相同，没有需要粘贴的文件");
+        }
+
+        let op = if cut { "mv" } else { "cp -r" };
+        let mut ok_count = 0usize;
+        for chunk in plan.chunks(20) {
+            let mut script = String::new();
+            for (idx, (src, dst, _)) in chunk.iter().enumerate() {
+                let cmd = format!(
+                    "({} {} {} 2>/dev/null && echo PB_OK_{} || echo PB_FAIL_{}); ",
+                    op,
+                    sh_quote(src),
+                    sh_quote(dst),
+                    idx,
+                    idx
+                );
+                script.push_str(&cmd);
+            }
+            let out = self.shell_str(serial, &script)?;
+            for idx in 0..chunk.len() {
+                if out.lines().any(|l| l.trim() == format!("PB_OK_{}", idx)) {
+                    ok_count += 1;
+                }
+            }
+        }
+
+        let media_paths: Vec<String> = plan.iter().flat_map(|(s, d, _)| vec![s.clone(), d.clone()]).collect();
+        self.scan_media(serial, &media_paths);
+        Ok((ok_count, eligible.len()))
+    }
+}
+
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() { format!("/{}", name) } else { format!("{}/{}", d, name) }
+}
+
+pub fn parent_path_of(path: &str) -> String {
+    let p = path.trim_end_matches('/');
+    match p.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => p[..i].to_string(),
+    }
+}
+
+/// Generates a non-colliding destination basename using Windows-style `name (N).ext` numbering.
+pub fn unique_dest_name(used: &mut std::collections::HashSet<String>, name: &str) -> String {
+    if !used.contains(name) {
+        used.insert(name.to_string());
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 => (&name[..idx], &name[idx + 1..]),
+        _ => (name, ""),
+    };
+    for n in 1..10_000 {
+        let candidate = if ext.is_empty() {
+            format!("{} ({})", stem, n)
+        } else {
+            format!("{} ({}).{}", stem, n, ext)
+        };
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    format!("{}_{}", name, HandShakerTs::now_ms())
+}
+
+struct HandShakerTs;
+impl HandShakerTs {
+    fn now_ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(1)
+    }
+}
+
+/// Returns false if `target_dir` is equal to or inside any directory in `sources`.
+pub fn is_valid_paste_target(sources: &[String], target_dir: &str) -> bool {
+    let t = target_dir.trim_end_matches('/');
+    for s in sources {
+        let sc = s.trim_end_matches('/');
+        if sc.is_empty() || t.is_empty() {
+            continue;
+        }
+        if t == sc || t.starts_with(&format!("{}/", sc)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn run_transfer_command(
@@ -733,6 +863,22 @@ mod tests {
         assert_eq!(parse_media_row(null_row).unwrap().mtime_secs, 1791462666);
         let zero_row = "Row: 6 _data=/sdcard/Pictures/d.jpg, _size=99, date_modified=1791462666, datetaken=0";
         assert_eq!(parse_media_row(zero_row).unwrap().mtime_secs, 1791462666);
+    }
+
+    #[test]
+    fn test_unique_dest_name_and_paste_target() {
+        let mut used: std::collections::HashSet<String> = ["笔记.txt".into(), "笔记 (1).txt".into(), ".gitignore".into(), "pic (1).png".into()].into_iter().collect();
+        assert_eq!(unique_dest_name(&mut used, "新建.txt"), "新建.txt");
+        assert_eq!(unique_dest_name(&mut used, "笔记.txt"), "笔记 (2).txt");
+        assert_eq!(unique_dest_name(&mut used, ".gitignore"), ".gitignore (1)");
+        assert_eq!(unique_dest_name(&mut used, "pic.png"), "pic.png");
+        assert_eq!(unique_dest_name(&mut used, "pic.png"), "pic (2).png");
+
+        assert!(is_valid_paste_target(&["/sdcard/DCIM".into()], "/sdcard/Pictures"));
+        assert!(is_valid_paste_target(&["/sdcard/A".into()], "/sdcard/AB"));
+        assert!(!is_valid_paste_target(&["/sdcard/A".into()], "/sdcard/A"));
+        assert!(!is_valid_paste_target(&["/sdcard/A".into()], "/sdcard/A/sub"));
+        assert!(!is_valid_paste_target(&["/sdcard/A/".into()], "/sdcard/A/sub/deep/"));
     }
 
     #[test]

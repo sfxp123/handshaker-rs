@@ -25,7 +25,7 @@ pub fn segmented_tabs(ui: &mut egui::Ui, labels: &[&str], active: &mut usize, he
         .corner_radius(height / 2.0)
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (i, label) in labels.iter().enumerate() {
                     let is_on = *active == i;

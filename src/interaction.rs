@@ -41,6 +41,8 @@ impl HandShakerApp {
     }
 
     /// Drive rubber-band selection from global pointer state and analytic item rectangles.
+    /// Returns the vertical scroll delta to apply this frame for edge auto-scrolling
+    /// (positive = scroll down toward lower items, negative = scroll up toward top items).
     pub fn update_marquee(
         &mut self,
         ctx: &egui::Context,
@@ -48,10 +50,10 @@ impl HandShakerApp {
         items: &[(String, Rect)],
         start_mode: MarqueeStart,
         exclusion_rects: &[Rect],
-    ) {
-        if self.confirm_dialog.is_some() || self.input_dialog.is_some() || self.preview_photo.is_some() || self.device_switcher_open {
+    ) -> f32 {
+        if self.confirm_dialog.is_some() || self.input_dialog.is_some() || self.preview_photo.is_some() || self.preview_video.is_some() || self.device_switcher_open {
             self.marquee = None;
-            return;
+            return 0.0;
         }
         let (pressed, down, raw_pos, ctrl) = ctx.input(|i| {
             (
@@ -120,6 +122,29 @@ impl HandShakerApp {
                 painter.rect_stroke(band, 2.0, Stroke::new(1.2, Color32::from_rgb(230, 152, 20)), egui::StrokeKind::Inside);
             }
         }
+
+        let auto_scroll = self.marquee_edge_scroll(ctx, view_rect);
+        if auto_scroll != 0.0 {
+            ctx.request_repaint();
+        }
+        auto_scroll
+    }
+
+    /// Edge auto-scroll delta while dragging a marquee (positive = down, negative = up).
+    pub fn marquee_edge_scroll(&self, ctx: &egui::Context, view_rect: Rect) -> f32 {
+        if !self.marquee.as_ref().map(|m| m.moved).unwrap_or(false) {
+            return 0.0;
+        }
+        let pointer = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+        if let Some(p) = pointer {
+            let edge = 38.0_f32;
+            if p.y > view_rect.bottom() - edge {
+                return ((p.y - (view_rect.bottom() - edge)) / edge * 44.0).clamp(5.0, 34.0);
+            } else if p.y < view_rect.top() + edge {
+                return -(((view_rect.top() + edge) - p.y) / edge * 44.0).clamp(5.0, 34.0);
+            }
+        }
+        0.0
     }
 
     pub fn apply_select_all(&mut self, pool: &[crate::model::RemoteFile]) {
@@ -157,6 +182,10 @@ impl HandShakerApp {
             return;
         }
 
+        if self.preview_video.is_some() {
+            return; // video preview modal handles its own keys
+        }
+
         // Preview modal: Esc/arrows handled by preview UI; Del deletes the currently viewed photo.
         if self.preview_photo.is_some() {
             if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -177,8 +206,45 @@ impl HandShakerApp {
             Category::File | Category::Download | Category::Photo | Category::Music | Category::Video
         );
 
-        if category_selectable && ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) {
+        let ctrl_a_pressed = ctx.input(|i| {
+            i.events.iter().any(|ev| matches!(
+                ev,
+                egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.ctrl
+            ))
+        });
+        if category_selectable && ctrl_a_pressed {
             self.select_all_requested = true;
+        }
+
+        if matches!(self.category, Category::File | Category::Download) {
+            // egui-winit converts Ctrl+C/X/V into dedicated Copy/Cut/Paste events before Key events.
+            let (cc, cx, cv) = ctx.input(|i| {
+                let mut cc = false;
+                let mut cx = false;
+                let mut cv = false;
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Copy => cc = true,
+                        egui::Event::Cut => cx = true,
+                        egui::Event::Paste(_) => cv = true,
+                        egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.ctrl => cc = true,
+                        egui::Event::Key { key: egui::Key::X, pressed: true, modifiers, .. } if modifiers.ctrl => cx = true,
+                        egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.ctrl => cv = true,
+                        _ => {}
+                    }
+                }
+                (cc, cx, cv)
+            });
+            if cc || cx {
+                let files: Vec<crate::model::RemoteFile> = self.file_entries.iter().filter(|f| self.selected_files.contains(&f.path)).cloned().collect();
+                self.copy_cut_files(files, cx);
+                return;
+            }
+            if cv {
+                let dir = self.file_path.clone();
+                self.paste_clipboard_into(&dir);
+                return;
+            }
         }
 
         if category_selectable && !self.selected_files.is_empty() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {

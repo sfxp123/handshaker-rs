@@ -9,6 +9,7 @@ mod model;
 mod selection;
 mod thumbs;
 mod timeline;
+mod vidpreview;
 mod views;
 
 use eframe::egui;

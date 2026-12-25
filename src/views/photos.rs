@@ -294,8 +294,16 @@ impl HandShakerApp {
         let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
         let mut cb_rects: Vec<Rect> = Vec::with_capacity(pool.len());
 
-        let view_rect_opt = egui::Frame::default().fill(BG_CARD).corner_radius(12).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let grid_outer = ui.available_rect_before_wrap();
+        let grid_total_h = num_rows as f32 * stride_y;
+        let grid_edge = self.marquee_edge_scroll(ui.ctx(), grid_outer);
+        let mut grid_sa = egui::ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
+        if grid_edge != 0.0 {
+            grid_sa = grid_sa.vertical_scroll_offset((self.marquee_cur_scroll + grid_edge).clamp(0.0, (grid_total_h - grid_outer.height()).max(0.0)));
+        }
+
+        let frame_out = egui::Frame::default().fill(BG_CARD).corner_radius(12).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            grid_sa.show_viewport(ui, |ui, viewport| {
                 let origin = ui.cursor().min;
                 let total_h = num_rows as f32 * stride_y;
                 for idx in 0..pool.len() {
@@ -397,10 +405,12 @@ impl HandShakerApp {
                 }
                 ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
                 Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
-            }).inner
+            })
         }).inner;
 
-        self.update_marquee(ui.ctx(), view_rect_opt, &all_rects, MarqueeStart::Anywhere, &cb_rects);
+        self.marquee_cur_scroll = frame_out.state.offset.y;
+        let view_rect_opt = frame_out.inner;
+        let _ = self.update_marquee(ui.ctx(), view_rect_opt, &all_rects, MarqueeStart::Anywhere, &cb_rects);
 
         self.photo_tab = photo_tab;
         self.search_text = search_text;
@@ -596,14 +606,20 @@ impl HandShakerApp {
         let mut select_day_idx: Option<usize> = None;
         let mut request_jump: Option<f32> = None;
 
+        let tl_edge = self.marquee_edge_scroll(ui.ctx(), list_rect);
+        let tl_prev_off = self.marquee_cur_scroll;
+        let tl_max_off = (total_h - list_rect.height()).max(0.0);
         let cur_y = ui.allocate_ui_at_rect(list_rect, |ui| {
             let mut sa = egui::ScrollArea::vertical()
                 .id_salt("photo_timeline_day_scroll")
-                .auto_shrink([false, false]);
+                .auto_shrink([false, false])
+                .drag_to_scroll(false);
             if let Some(off) = self.timeline_jump_to.take() {
                 sa = sa.vertical_scroll_offset(off);
             } else if let Some(off) = jump_to.take() {
                 sa = sa.vertical_scroll_offset(off);
+            } else if tl_edge != 0.0 {
+                sa = sa.vertical_scroll_offset((tl_prev_off + tl_edge).clamp(0.0, tl_max_off));
             }
             sa.show_viewport(ui, |ui, viewport| {
                 let origin = ui.cursor().min;
@@ -731,6 +747,7 @@ impl HandShakerApp {
                 let _ = ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(list_w, total_h)));
             }).state.offset.y
         }).inner;
+        self.marquee_cur_scroll = cur_y;
 
         // Right-side timeline year scrubber
         let scrub_rect = Rect::from_min_max(
@@ -809,7 +826,7 @@ impl HandShakerApp {
 
         self.selected_files = selected;
         self.select_anchor = anchor;
-        self.update_marquee(ui.ctx(), list_rect, &all_tl_rects, MarqueeStart::Anywhere, &tl_cb_rects);
+        let _ = self.update_marquee(ui.ctx(), list_rect, &all_tl_rects, MarqueeStart::Anywhere, &tl_cb_rects);
 
         if let Some(off) = request_jump {
             self.timeline_jump_to = Some(off);

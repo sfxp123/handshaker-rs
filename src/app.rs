@@ -33,6 +33,7 @@ pub(crate) enum OpMsg {
     PreviewLoaded(u64, String, Result<(usize, usize, Vec<u8>), String>),
     OpenReady(u64, PathBuf),
     MutateDone(u64, String, bool),
+    PasteDone(u64, anyhow::Result<(usize, usize)>),
 }
 
 pub(crate) struct PreviewState {
@@ -42,6 +43,19 @@ pub(crate) struct PreviewState {
     pub loading: bool,
     pub path: String,
     pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct FileClipboard {
+    pub serial: String,
+    pub files: Vec<RemoteFile>,
+    pub cut: bool,
+}
+
+pub struct VideoPreviewState {
+    pub file: RemoteFile,
+    pub paths: Vec<String>,
+    pub index: usize,
 }
 
 pub(crate) enum ConfirmAction {
@@ -230,6 +244,13 @@ pub struct HandShakerApp {
     pub device_switcher_open: bool,
     pub switcher_anchor_rect: Rect,
     pub ui_zoom: f32,
+
+    pub file_clipboard: Option<FileClipboard>,
+    pub video_view_grid: bool,
+    pub music_view_grid: bool,
+    pub video_thumbs: crate::vidpreview::VideoThumbManager,
+    pub preview_video: Option<VideoPreviewState>,
+    pub marquee_cur_scroll: f32,
 }
 
 impl HandShakerApp {
@@ -240,6 +261,7 @@ impl HandShakerApp {
 
         let icons = IconBank::load(&ctx);
         let thumbs = ThumbManager::new(&ctx, &rt);
+        let video_thumbs = crate::vidpreview::VideoThumbManager::new(&ctx, &rt);
         let (dev_tx, dev_rx) = unbounded::<Vec<DeviceEntry>>();
         {
             let rt_poll = rt.clone();
@@ -384,6 +406,12 @@ impl HandShakerApp {
             device_switcher_open: false,
             switcher_anchor_rect: Rect::NOTHING,
             ui_zoom: saved_zoom,
+            file_clipboard: None,
+            video_view_grid: false,
+            music_view_grid: false,
+            video_thumbs,
+            preview_video: None,
+            marquee_cur_scroll: 0.0,
         })
     }
 
@@ -891,6 +919,196 @@ impl HandShakerApp {
         self.selected_files.clear();
     }
 
+    pub fn copy_cut_files(&mut self, files: Vec<RemoteFile>, cut: bool) {
+        let Some(serial) = self.selected_serial.clone() else { return };
+        if files.is_empty() {
+            self.toast("请先选择要复制或剪切的文件");
+            return;
+        }
+        let n = files.len();
+        self.file_clipboard = Some(FileClipboard { serial, files, cut });
+        if cut {
+            self.toast(format!("已剪切 {} 项（粘贴前原文件保持不动），进入目标文件夹按 Ctrl+V 粘贴移动", n));
+        } else {
+            self.toast(format!("已复制 {} 项，进入目标文件夹后按 Ctrl+V 粘贴（重名自动加序号）", n));
+        }
+    }
+
+    pub fn paste_clipboard_into(&mut self, target_dir: &str) {
+        let Some(clip) = self.file_clipboard.clone() else {
+            self.toast("剪贴板为空，先选中文件后点「复制」或「剪切」");
+            return;
+        };
+        let Some(cur_serial) = self.selected_serial.clone() else { return };
+        if clip.serial != cur_serial {
+            self.toast("文件剪贴板来自另一台手机；跨手机转移请先「导出到电脑」再「导入文件」");
+            return;
+        }
+        let target = target_dir.to_string();
+        self.set_status(format!("正在手机内{}到 {}...", if clip.cut { "移动" } else { "复制" }, target));
+        let rt = self.rt.clone();
+        let tx = self.op_tx.clone();
+        let cx = self.ctx.clone();
+        let gen = self.device_gen;
+        std::thread::spawn(move || {
+            let res = rt.paste_files(&cur_serial, &clip.files, &target, clip.cut).map_err(|e| anyhow::anyhow!(e.to_string()));
+            let _ = tx.send(OpMsg::PasteDone(gen, res));
+            cx.request_repaint();
+        });
+    }
+
+    pub fn open_video_preview(&mut self, file: RemoteFile, ordered_paths: Vec<String>) {
+        let idx = ordered_paths.iter().position(|p| p == &file.path).unwrap_or(0);
+        self.preview_video = Some(VideoPreviewState { file, paths: ordered_paths, index: idx });
+    }
+
+    pub fn play_video_on_pc(&mut self, file: &RemoteFile) {
+        if let Some(serial) = self.selected_serial.clone() {
+            let cached = self.video_thumbs.local_cached_path(&self.rt, &serial, file);
+            if cached.exists() {
+                self.toast(format!("已用系统播放器打开（本地已缓存）：{}", file.name));
+                crate::adb::open_local_file(&cached);
+                return;
+            }
+        }
+        self.open_file_on_pc(&file.path, &file.name);
+    }
+
+    fn video_preview_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(vp) = self.preview_video.as_ref() else { return };
+        let file = vp.file.clone();
+        let cur_idx = vp.index;
+        let total = vp.paths.len();
+        let serial = self.selected_serial.clone().unwrap_or_default();
+
+        let tex_id = self.video_thumbs.get(&self.ctx, &self.rt, &serial, &file).map(|t| (t.id(), t.size_vec2()));
+        let vinfo = self.video_thumbs.info(&serial, &file);
+        let loading = self.video_thumbs.is_loading(&serial, &file);
+        let codec_text = vinfo.as_ref().map(|v| v.codec_label.clone()).unwrap_or_else(|| format_ext_badge(&file));
+        let res_text = vinfo.as_ref().filter(|v| v.width > 0 && v.height > 0).map(|v| format!("{}×{}", v.width, v.height)).unwrap_or_default();
+        let dur_text = vinfo.as_ref().filter(|v| v.duration_ms > 0).map(|v| {
+            let s = v.duration_ms / 1000;
+            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+        }).unwrap_or_else(|| file.duration_string());
+
+        let mut close = false;
+        let mut prev = false;
+        let mut next = false;
+        let mut play = false;
+        let mut delete_cur = false;
+
+        let keys = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::Delete)));
+        if keys.0 { close = true; }
+        if keys.1 { prev = true; }
+        if keys.2 { next = true; }
+        if keys.3 { play = true; }
+        if keys.4 { delete_cur = true; }
+
+        let short_name = file.name.clone();
+        egui::Window::new("预览视频")
+            .id(egui::Id::new("video_preview_win"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(880.0, 680.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(226, 229, 235)))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(32.0);
+                    ui.label(RichText::new(&short_name).size(14.5).color(TEXT_MAIN).strong());
+                    if total > 1 {
+                        ui.label(RichText::new(format!("{}/{}", cur_idx + 1, total)).size(12.5).color(ACCENT_TEXT).strong());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭 Esc").clicked() { close = true; }
+                        if ui.button("导出到电脑").clicked() { self.export_files(vec![file.clone()]); }
+                        if ui.add(egui::Button::new(RichText::new("在电脑播放").color(Color32::from_rgb(58, 40, 4)).strong()).fill(ACCENT).stroke(Stroke::NONE).corner_radius(8).min_size(Vec2::new(96.0, 30.0))).clicked() {
+                            play = true;
+                        }
+                        if total > 1 && ui.button("下一张 ›").clicked() { next = true; }
+                        if total > 1 && ui.button("‹ 上一张").clicked() { prev = true; }
+                    });
+                });
+                ui.add_space(8.0);
+                let avail_w = ui.available_width().clamp(320.0, 1100.0);
+                let avail_h = (ui.available_height() - 60.0).clamp(220.0, 500.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, avail_h), Sense::hover());
+                ui.painter().rect_filled(rect, 10, Color32::from_rgb(22, 23, 27));
+                let pad = rect.shrink(12.0);
+                if let Some((id, sz)) = tex_id {
+                    let scale = (pad.width() / sz.x).min(pad.height() / sz.y);
+                    let dst = Rect::from_center_size(pad.center(), sz * scale);
+                    ui.painter().image(id, dst, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    let cr = ui.interact(dst, egui::Id::new("video_preview_frame_click"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if cr.clicked() { play = true; }
+                } else {
+                    let c = rect.center() + Vec2::new(0.0, -24.0);
+                    ui.painter().circle_filled(c, 40.0, Color32::from_rgba_unmultiplied(244, 174, 46, 215));
+                    let t1 = Pos2::new(c.x - 10.0, c.y - 17.0);
+                    let t2 = Pos2::new(c.x - 10.0, c.y + 17.0);
+                    let t3 = Pos2::new(c.x + 19.0, c.y);
+                    let wst = Stroke::new(5.0, Color32::WHITE);
+                    ui.painter().line_segment([t1, t3], wst);
+                    ui.painter().line_segment([t3, t2], wst);
+                    ui.painter().line_segment([t2, t1], wst);
+                    let msg = if loading { "正在从手机提取视频信息与首帧..." } else { "点击「在电脑播放」或下方画面按钮观看原片" };
+                    ui.painter().text(Pos2::new(rect.center().x, c.y + 66.0), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(15.0), Color32::from_rgb(230, 233, 240));
+                    if vinfo.is_some() && tex_id.is_none() && !loading {
+                        ui.painter().text(Pos2::new(rect.center().x, c.y + 92.0), egui::Align2::CENTER_CENTER, "该视频编码（如 H.265）不支持内置首帧解码，可用系统播放器高清播放", egui::FontId::proportional(12.0), Color32::from_rgb(150, 158, 175));
+                    }
+                    let pc_btn = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 42.0), Vec2::new(168.0, 34.0));
+                    if ui.put(pc_btn, egui::Button::new(RichText::new("在电脑播放此视频").color(Color32::from_rgb(58, 40, 4)).strong()).fill(ACCENT).stroke(Stroke::NONE).corner_radius(17.0)).clicked() {
+                        play = true;
+                    }
+                }
+
+                // Top-left info badges on canvas (drawn last so they sit over the frame).
+                let mut badge = codec_text.clone();
+                if !res_text.is_empty() { badge.push_str(&format!("  ·  {}", res_text)); }
+                if dur_text != "-" && !dur_text.is_empty() { badge.push_str(&format!("  ·  {}", dur_text)); }
+                let bp = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.make_persistent_id("vp_badge")));
+                let tw = bp.layout(badge.clone(), egui::FontId::proportional(12.0), Color32::WHITE, f32::INFINITY).size().x;
+                let br = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::new(tw + 22.0, 26.0));
+                bp.rect_filled(br, 13.0, Color32::from_rgba_unmultiplied(20, 22, 28, 185));
+                bp.text(br.left_center() + Vec2::new(11.0, 0.0), egui::Align2::LEFT_CENTER, badge, egui::FontId::proportional(12.0), Color32::WHITE);
+
+                ui.allocate_exact_size(Vec2::new(avail_w, 22.0), Sense::hover());
+                ui.painter().text(Pos2::new(rect.left() + 2.0, rect.bottom() + 6.0), egui::Align2::LEFT_TOP, format!("{}  ·  {}", fmt_bytes(file.size), file.path), egui::FontId::proportional(11.0), TEXT_SUB);
+                ui.painter().text(Pos2::new(rect.right() - 2.0, rect.bottom() + 6.0), egui::Align2::RIGHT_TOP, "Space 播放 · Del 删除 · Esc 关闭", egui::FontId::proportional(11.0), TEXT_SUB);
+            });
+
+        if prev {
+            if let Some(p) = self.preview_video.as_mut().filter(|p| !p.paths.is_empty()) {
+                p.index = if p.index == 0 { p.paths.len() - 1 } else { p.index - 1 };
+                let np = p.paths[p.index].clone();
+                if let Some(nf) = self.videos.iter().find(|f| f.path == np).cloned() { p.file = nf; }
+            }
+        }
+        if next {
+            if let Some(p) = self.preview_video.as_mut().filter(|p| !p.paths.is_empty()) {
+                p.index = (p.index + 1) % p.paths.len();
+                let np = p.paths[p.index].clone();
+                if let Some(nf) = self.videos.iter().find(|f| f.path == np).cloned() { p.file = nf; }
+            }
+        }
+        if play {
+            self.play_video_on_pc(&file);
+        }
+        if delete_cur {
+            self.preview_video = None;
+            self.request_delete_files(vec![file]);
+        } else if close {
+            self.preview_video = None;
+        }
+    }
+
     pub fn refresh_after_mutation(&mut self) {
         if self.category == Category::File || self.category == Category::Download {
             let p = self.file_path.clone();
@@ -1113,6 +1331,7 @@ impl HandShakerApp {
 
     fn drain_background(&mut self) {
         self.thumbs.drain(&self.ctx);
+        self.video_thumbs.drain(&self.ctx);
         self.scan_mirror();
 
         while let Ok(list) = self.dev_rx.try_recv() {
@@ -1254,6 +1473,21 @@ impl HandShakerApp {
                 OpMsg::MutateDone(gen, msg, ok) if gen == self.device_gen => {
                     self.toast(format!("{}{}", msg, if ok { "" } else { "（部分操作失败，请检查权限）" }));
                     self.refresh_after_mutation();
+                }
+                OpMsg::PasteDone(gen, res) if gen == self.device_gen => {
+                    self.file_loading = false;
+                    match res {
+                        Ok((ok, total)) => {
+                            if self.file_clipboard.as_ref().map(|c| c.cut).unwrap_or(false) {
+                                self.file_clipboard = None;
+                            }
+                            self.toast(format!("已在手机内粘贴完成：成功 {} / {} 项", ok, total));
+                            self.refresh_after_mutation();
+                        }
+                        Err(e) => {
+                            self.toast(format!("粘贴未完成：{}", e));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1709,7 +1943,7 @@ impl HandShakerApp {
                         ui.add_space(48.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new("HandShaker Rust · 第三方实验版").size(16.0).strong());
-                            ui.label(RichText::new("版本 0.3.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
+                            ui.label(RichText::new("版本 0.4.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
                         });
                     });
                     ui.separator();
@@ -1805,8 +2039,6 @@ impl HandShakerApp {
                 });
         }
 
-        self.confirm_dialog_ui(ctx);
-
         if let Some(mut dlg) = self.input_dialog.take() {
             let mut keep = true;
             let mut submit = false;
@@ -1844,6 +2076,8 @@ impl HandShakerApp {
         }
 
         self.preview_modal_ui(ctx);
+        self.video_preview_modal_ui(ctx);
+        self.confirm_dialog_ui(ctx);
     }
 
 

@@ -6,9 +6,20 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 impl HandShakerApp {
     pub fn render_files(&mut self, ui: &mut egui::Ui) {
+        let mut pool: Vec<RemoteFile> = {
+            let q = self.search_text.trim().to_lowercase();
+            self.file_entries.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).cloned().collect()
+        };
+        sort_files(&mut pool, &self.sort_by);
+
+        if self.select_all_requested {
+            self.select_all_requested = false;
+            self.apply_select_all(&pool);
+        }
+
+
         let root = self.current_root().to_string();
 
-        // Breadcrumb bar (HandShaker BreadcrumbButtonStyle)
         let mut navigate_to: Option<String> = None;
         ui.horizontal(|ui| {
             if small_action_button(ui, "← 上级", self.file_path != root).clicked() {
@@ -27,12 +38,11 @@ impl HandShakerApp {
                 self.load_file_dir(&p);
             }
             ui.separator();
-            // Build breadcrumb segments
             let cur = self.file_path.trim_end_matches('/').to_string();
             let rel = cur.strip_prefix(&root).unwrap_or("").trim_matches('/');
             let mut acc = root.clone();
             let seg_root_label = if self.category == Category::Download { "下载" } else { "手机" };
-            let root_btn = egui::Button::new(RichText::new(seg_root_label).size(12.0).color(crate::views::ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+            let root_btn = egui::Button::new(RichText::new(seg_root_label).size(12.0).color(ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
             if ui.add(root_btn).clicked() {
                 navigate_to = Some(root.clone());
             }
@@ -40,7 +50,7 @@ impl HandShakerApp {
                 for part in rel.split('/') {
                     ui.label(RichText::new("›").size(12.0).color(TEXT_SUB));
                     acc = join_remote(&acc, part);
-                    let btn = egui::Button::new(RichText::new(part).size(12.0).color(crate::views::ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+                    let btn = egui::Button::new(RichText::new(part).size(12.0).color(ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
                     if ui.add(btn).clicked() {
                         navigate_to = Some(acc.clone());
                     }
@@ -59,14 +69,15 @@ impl HandShakerApp {
         }
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("路径:").size(12.0).color(TEXT_SUB));
-            let te = ui.add(egui::TextEdit::singleline(&mut self.file_path_input).desired_width(280.0));
+            let te = ui.add(egui::TextEdit::singleline(&mut self.file_path_input).desired_width(240.0));
             if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let p = self.file_path_input.clone();
                 self.load_file_dir(&p);
             }
             let sel = self.selected_from(&self.file_entries);
+            let can_paste = self.file_clipboard.as_ref().map(|c| Some(&c.serial) == self.selected_serial.as_ref()).unwrap_or(false);
             if small_action_button(ui, "导入文件", true).clicked() {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     self.import_local_files(files, self.file_path.clone());
@@ -76,6 +87,18 @@ impl HandShakerApp {
                 let dir = self.file_path.clone();
                 self.run_input_dialog_new_folder(&dir);
             }
+            ui.separator();
+            if small_action_button(ui, "复制", !sel.is_empty()).clicked() {
+                self.copy_cut_files(sel.clone(), false);
+            }
+            if small_action_button(ui, "剪切", !sel.is_empty()).clicked() {
+                self.copy_cut_files(sel.clone(), true);
+            }
+            if small_action_button(ui, "粘贴", can_paste).clicked() {
+                let dir = self.file_path.clone();
+                self.paste_clipboard_into(&dir);
+            }
+            ui.separator();
             if small_action_button(ui, "导出选中", !sel.is_empty()).clicked() {
                 self.export_files(sel.clone());
             }
@@ -87,36 +110,32 @@ impl HandShakerApp {
             if small_action_button(ui, "删除", !sel.is_empty()).clicked() {
                 self.request_delete_files(sel.clone());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut mode = if self.file_view_grid { 1 } else { 0 };
-                if segmented_tabs(ui, &["列表", "图标"], &mut mode, 30.0) {
-                    self.file_view_grid = mode == 1;
-                }
-            });
+            ui.separator();
+            let mut mode = if self.file_view_grid { 1 } else { 0 };
+            if segmented_tabs(ui, &["列表", "图标"], &mut mode, 30.0) {
+                self.file_view_grid = mode == 1;
+            }
         });
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let q = self.search_text.trim().to_lowercase();
             let shown = self.file_entries.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).count();
             ui.label(RichText::new(format!("{}   ·   显示 {} / {} 项", self.file_path, shown, self.file_entries.len())).size(11.5).color(TEXT_SUB));
             if self.file_loading {
-                ui.label(RichText::new("读取中...").size(11.5).color(ACCENT_HINT));
+                ui.label(RichText::new("读取中...").size(11.5).color(ACCENT_TEXT));
             }
-            ui.label(RichText::new("拖动即可框选 · Shift 连选 · Ctrl 多选 · Del 删除 · Ctrl+A 全选").size(11.0).color(ACCENT_TEXT));
+            if let Some(fc) = &self.file_clipboard {
+                ui.label(
+                    RichText::new(format!("· 剪贴板：{} {} 项（Ctrl+V 粘贴）", if fc.cut { "已剪切" } else { "已复制" }, fc.files.len()))
+                        .size(11.0)
+                        .color(ACCENT_TEXT)
+                        .strong(),
+                );
+            }
+            ui.label(RichText::new("框选拖动 · Ctrl+C/X/V 复制剪切粘贴 · Shift 连选 · Del 删除").size(11.0).color(TEXT_SUB));
         });
         ui.add_space(4.0);
-
-        let mut pool: Vec<RemoteFile> = {
-            let q = self.search_text.trim().to_lowercase();
-            self.file_entries.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).cloned().collect()
-        };
-        sort_files(&mut pool, &self.sort_by);
-
-        if self.select_all_requested {
-            self.select_all_requested = false;
-            self.apply_select_all(&pool);
-        }
 
         if self.file_view_grid {
             self.render_files_grid(ui, &pool);
@@ -130,25 +149,34 @@ impl HandShakerApp {
         if n == "dcim" { "folder_camera" } else if n.contains("picture") { "folder_photo" } else if n.contains("download") { "folder_download" } else if n.contains("music") { "folder_music" } else { "folder" }
     }
 
-    fn paint_file_list_row(&self, ui: &egui::Ui, rect: Rect, f: &RemoteFile, sel: bool, hovered: bool, avail_w: f32) {
-        ui.painter().rect_filled(rect, 6, if sel { ACCENT_BG } else if hovered { Color32::from_rgb(243, 245, 250) } else { Color32::WHITE });
-        if sel {
-            ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, Color32::from_rgb(245, 206, 130)), egui::StrokeKind::Inside);
+    fn is_cut_dimmed(&self, path: &str) -> bool {
+        self.file_clipboard.as_ref().map(|c| c.cut && c.files.iter().any(|x| x.path == path)).unwrap_or(false)
+    }
+
+    fn context_copy_cut_paste_items(&self, ui: &mut egui::Ui, f: &RemoteFile, sel_now: bool, pool: &[RemoteFile], cc_req: &mut Option<(bool, Vec<RemoteFile>)>, paste_req: &mut Option<String>) {
+        let op_files = || -> Vec<RemoteFile> {
+            if sel_now {
+                pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect()
+            } else {
+                vec![f.clone()]
+            }
+        };
+        if ui.button("复制 (Ctrl+C)").clicked() {
+            *cc_req = Some((false, op_files()));
+            ui.close_menu();
         }
-        if f.is_dir {
-            let key = self.folder_icon_key(f);
-            self.icons.paint(ui, key, Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::new(24.0, 24.0)));
-        } else {
-            self.draw_ext_badge(ui, rect.left_center() + Vec2::new(18.0, 0.0), f);
+        if ui.button("剪切 (Ctrl+X)").clicked() {
+            *cc_req = Some((true, op_files()));
+            ui.close_menu();
         }
-        let max_name = ((avail_w - 430.0) / 8.0).max(12.0) as usize;
-        let name = if f.name.chars().count() > max_name {
-            format!("{}…", f.name.chars().take(max_name - 1).collect::<String>())
-        } else { f.name.clone() };
-        ui.painter().text(Pos2::new(rect.left() + 34.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.5), TEXT_MAIN);
-        ui.painter().text(Pos2::new(rect.right() - 380.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "文件夹".to_string() } else { format_ext_badge(f) }, egui::FontId::proportional(11.5), TEXT_SUB);
-        ui.painter().text(Pos2::new(rect.right() - 270.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "-".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(11.5), TEXT_SUB);
-        ui.painter().text(Pos2::new(rect.right() - 150.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(11.5), TEXT_SUB);
+        if let Some(fc) = &self.file_clipboard {
+            if fc.serial.as_str() == self.serial().unwrap_or("") {
+                if ui.button(if f.is_dir { "粘贴到此文件夹内" } else { "粘贴到当前目录" }).clicked() {
+                    *paste_req = Some(if f.is_dir { f.path.clone() } else { parent_remote(&f.path) });
+                    ui.close_menu();
+                }
+            }
+        }
     }
 
     fn render_files_list(&mut self, ui: &mut egui::Ui, pool: &[RemoteFile]) {
@@ -166,17 +194,27 @@ impl HandShakerApp {
             return;
         }
 
+        let outer_avail = ui.available_rect_before_wrap();
+        let total_h = pool.len() as f32 * row_h;
+        let edge_delta = self.marquee_edge_scroll(ui.ctx(), outer_avail);
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
+        if edge_delta != 0.0 {
+            let max_off = (total_h - outer_avail.height()).max(0.0);
+            sa = sa.vertical_scroll_offset((self.marquee_cur_scroll + edge_delta).clamp(0.0, max_off));
+        }
+
         let ordered_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
         let mut enter_dir: Option<String> = None;
         let mut open_file: Option<(String, String)> = None;
         let mut rename_file: Option<RemoteFile> = None;
         let mut export_files: Vec<RemoteFile> = Vec::new();
         let mut delete_files: Vec<RemoteFile> = Vec::new();
+        let mut cc_req: Option<(bool, Vec<RemoteFile>)> = None;
+        let mut paste_req: Option<String> = None;
         let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
 
-        let view_rect = egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let sa_out = sa.show_viewport(ui, |ui, viewport| {
             let origin = ui.cursor().min;
-            let total_h = pool.len() as f32 * row_h;
             for (i, f) in pool.iter().enumerate() {
                 all_rects.push((
                     f.path.clone(),
@@ -193,9 +231,28 @@ impl HandShakerApp {
                 let f = &pool[i];
                 let rect = all_rects[i].1;
                 let sel = self.selected_files.contains(&f.path);
+                let cut_dim = self.is_cut_dimmed(&f.path);
                 let wid = ui.make_persistent_id(("files_list_row", &f.path));
                 let resp = ui.interact(rect, wid, Sense::click());
-                self.paint_file_list_row(ui, rect, f, sel, resp.hovered(), avail_w);
+
+                ui.painter().rect_filled(rect, 6, if sel { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(243, 245, 250) } else if cut_dim { Color32::from_rgb(248, 249, 252) } else { Color32::WHITE });
+                if sel {
+                    ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, Color32::from_rgb(245, 206, 130)), egui::StrokeKind::Inside);
+                }
+                if f.is_dir {
+                    let key = self.folder_icon_key(f);
+                    self.icons.paint(ui, key, Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::new(24.0, 24.0)));
+                } else {
+                    self.draw_ext_badge(ui, rect.left_center() + Vec2::new(18.0, 0.0), f);
+                }
+                let max_name = ((avail_w - 430.0) / 8.0).max(12.0) as usize;
+                let name = if f.name.chars().count() > max_name {
+                    format!("{}…", f.name.chars().take(max_name - 1).collect::<String>())
+                } else { f.name.clone() };
+                ui.painter().text(Pos2::new(rect.left() + 34.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.5), if cut_dim { TEXT_SUB } else { TEXT_MAIN });
+                ui.painter().text(Pos2::new(rect.right() - 380.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "文件夹".to_string() } else { format_ext_badge(f) }, egui::FontId::proportional(11.5), TEXT_SUB);
+                ui.painter().text(Pos2::new(rect.right() - 270.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "-".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(11.5), TEXT_SUB);
+                ui.painter().text(Pos2::new(rect.right() - 150.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(11.5), TEXT_SUB);
 
                 if resp.double_clicked() {
                     if f.is_dir { enter_dir = Some(f.path.clone()); } else { open_file = Some((f.path.clone(), f.name.clone())); }
@@ -213,6 +270,8 @@ impl HandShakerApp {
                         if f_clone.is_dir { enter_dir = Some(f_clone.path.clone()); } else { open_file = Some((f_clone.path.clone(), f_clone.name.clone())); }
                         ui.close_menu();
                     }
+                    ui.separator();
+                    self.context_copy_cut_paste_items(ui, &f_clone, sel_now, pool, &mut cc_req, &mut paste_req);
                     if ui.button("导出到 Windows").clicked() {
                         export_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
                         ui.close_menu();
@@ -234,12 +293,16 @@ impl HandShakerApp {
             }
             ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
             Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
-        }).inner;
+        });
 
-        self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
+        self.marquee_cur_scroll = sa_out.state.offset.y;
+        let view_rect = sa_out.inner;
+        let _ = self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
 
         if let Some(d) = enter_dir { self.load_file_dir(&d); }
         if let Some((p, n)) = open_file { self.open_file_on_pc(&p, &n); }
+        if let Some((cut_flag, fs)) = cc_req { self.copy_cut_files(fs, cut_flag); }
+        if let Some(pd) = paste_req { self.paste_clipboard_into(&pd); }
         if let Some(f) = rename_file { self.run_input_dialog_rename(&f); }
         if !export_files.is_empty() { self.export_files(export_files); }
         if !delete_files.is_empty() { self.request_delete_files(delete_files); }
@@ -258,16 +321,26 @@ impl HandShakerApp {
         let rows = (pool.len() + cols - 1) / cols;
         let ordered_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
 
+        let outer_avail = ui.available_rect_before_wrap();
+        let total_h = rows as f32 * stride_y;
+        let edge_delta = self.marquee_edge_scroll(ui.ctx(), outer_avail);
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
+        if edge_delta != 0.0 {
+            let max_off = (total_h - outer_avail.height()).max(0.0);
+            sa = sa.vertical_scroll_offset((self.marquee_cur_scroll + edge_delta).clamp(0.0, max_off));
+        }
+
         let mut enter_dir: Option<String> = None;
         let mut open_file: Option<(String, String)> = None;
         let mut rename_file: Option<RemoteFile> = None;
         let mut export_files: Vec<RemoteFile> = Vec::new();
         let mut delete_files: Vec<RemoteFile> = Vec::new();
+        let mut cc_req: Option<(bool, Vec<RemoteFile>)> = None;
+        let mut paste_req: Option<String> = None;
         let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
 
-        let view_rect = egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let sa_out = sa.show_viewport(ui, |ui, viewport| {
             let origin = ui.cursor().min;
-            let total_h = rows as f32 * stride_y;
             for idx in 0..pool.len() {
                 let r = idx / cols;
                 let c = idx % cols;
@@ -287,9 +360,10 @@ impl HandShakerApp {
                     let f = &pool[idx];
                     let rect = all_rects[idx].1;
                     let sel = self.selected_files.contains(&f.path);
+                    let cut_dim = self.is_cut_dimmed(&f.path);
                     let wid = ui.make_persistent_id(("files_grid_card", &f.path));
                     let resp = ui.interact(rect, wid, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().rect_filled(rect, 8, if sel { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(246, 247, 252) } else { Color32::WHITE });
+                    ui.painter().rect_filled(rect, 8, if sel { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(246, 247, 252) } else if cut_dim { Color32::from_rgb(245, 246, 249) } else { Color32::WHITE });
                     ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, if sel { ACCENT } else { BORDER }), egui::StrokeKind::Inside);
                     if f.is_dir {
                         let key = self.folder_icon_key(f);
@@ -297,8 +371,11 @@ impl HandShakerApp {
                     } else {
                         self.draw_ext_badge_big(ui, rect.center_top() + Vec2::new(0.0, 40.0), f);
                     }
+                    if cut_dim {
+                        ui.painter().rect_filled(rect.shrink(2.0), 6, Color32::from_rgba_unmultiplied(255, 255, 255, 115));
+                    }
                     let name: String = if f.name.chars().count() > 11 { format!("{}…", f.name.chars().take(10).collect::<String>()) } else { f.name.clone() };
-                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 38.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), TEXT_MAIN);
+                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 38.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), if cut_dim { TEXT_SUB } else { TEXT_MAIN });
                     ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 18.0), egui::Align2::CENTER_CENTER, if f.is_dir { "文件夹".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(10.5), TEXT_SUB);
 
                     if resp.double_clicked() {
@@ -317,6 +394,8 @@ impl HandShakerApp {
                             if f_clone.is_dir { enter_dir = Some(f_clone.path.clone()); } else { open_file = Some((f_clone.path.clone(), f_clone.name.clone())); }
                             ui.close_menu();
                         }
+                        ui.separator();
+                        self.context_copy_cut_paste_items(ui, &f_clone, sel_now, pool, &mut cc_req, &mut paste_req);
                         if ui.button("导出到 Windows").clicked() {
                             export_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
                             ui.close_menu();
@@ -339,12 +418,16 @@ impl HandShakerApp {
             }
             ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
             Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
-        }).inner;
+        });
 
-        self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
+        self.marquee_cur_scroll = sa_out.state.offset.y;
+        let view_rect = sa_out.inner;
+        let _ = self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
 
         if let Some(d) = enter_dir { self.load_file_dir(&d); }
         if let Some((p, n)) = open_file { self.open_file_on_pc(&p, &n); }
+        if let Some((cut_flag, fs)) = cc_req { self.copy_cut_files(fs, cut_flag); }
+        if let Some(pd) = paste_req { self.paste_clipboard_into(&pd); }
         if let Some(f) = rename_file { self.run_input_dialog_rename(&f); }
         if !export_files.is_empty() { self.export_files(export_files); }
         if !delete_files.is_empty() { self.request_delete_files(delete_files); }
@@ -378,5 +461,3 @@ impl HandShakerApp {
         ui.painter().text(center, egui::Align2::CENTER_CENTER, &ext.chars().take(4).collect::<String>().to_uppercase(), egui::FontId::proportional(13.0), Color32::WHITE);
     }
 }
-
-const ACCENT_HINT: Color32 = crate::views::ACCENT_TEXT;
