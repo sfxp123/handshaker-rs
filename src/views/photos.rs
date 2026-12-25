@@ -1,5 +1,7 @@
 use crate::app::HandShakerApp;
+use crate::interaction::MarqueeStart;
 use crate::model::{parent_remote, RemoteFile};
+use crate::selection;
 use crate::thumbs::is_thumb_decodable;
 use crate::timeline::{group_by_day, group_by_month, group_by_year, in_scope_ts, DayGroup};
 use crate::views::{
@@ -140,6 +142,8 @@ impl HandShakerApp {
             if segmented_tabs(ui, &["时间轴", "全部", "相机", "相册"], &mut photo_tab, 34.0) {
                 self.thumbs.cancel_pending();
                 self.selected_files.clear();
+                self.select_anchor = None;
+                self.select_all_requested = false;
                 photo_album_filter = None;
                 self.timeline_scope = None;
                 self.timeline_jump_to = None;
@@ -180,12 +184,19 @@ impl HandShakerApp {
             };
             in_tab && matches_query(f, search_text.trim())
         }).cloned().collect();
+        if self.select_all_requested {
+            self.select_all_requested = false;
+            self.selected_files = pool.iter().map(|f| f.path.clone()).collect();
+            self.select_anchor = pool.last().map(|f| f.path.clone());
+        }
         let all_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
 
         let mut selected = self.selected_files.clone();
+        let mut anchor = self.select_anchor.clone();
         let mut preview_req: Option<usize> = None;
         let mut export_now: Vec<RemoteFile> = Vec::new();
         let mut delete_now: Option<RemoteFile> = None;
+        let mut multi_delete_now: Vec<RemoteFile> = Vec::new();
         let mut do_import = false;
         let mut do_export = false;
         let mut do_delete = false;
@@ -251,6 +262,7 @@ impl HandShakerApp {
             self.photo_grid = photo_grid;
             self.photo_album_filter = photo_album_filter;
             self.selected_files = selected;
+            self.select_anchor = anchor;
             return;
         }
         if let Some(err) = &self.photos_error {
@@ -268,95 +280,134 @@ impl HandShakerApp {
             self.photo_grid = photo_grid;
             self.photo_album_filter = photo_album_filter;
             self.selected_files = selected;
+            self.select_anchor = anchor;
             return;
         }
 
         let card_w = photo_grid;
         let card_h = card_w + 40.0;
+        let stride_y = card_h + 10.0;
         let avail_w = ui.available_width().max(120.0);
         let cols = ((avail_w / (card_w + 10.0)).floor() as usize).max(1);
         let num_rows = (pool.len() + cols - 1) / cols;
         let serial = self.selected_serial.clone().unwrap_or_default();
-        let sel_pool_snapshot: Vec<RemoteFile> = pool.iter().filter(|x| selected.contains(&x.path)).cloned().collect();
+        let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
+        let mut cb_rects: Vec<Rect> = Vec::with_capacity(pool.len());
 
-        egui::Frame::default().fill(BG_CARD).corner_radius(12).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, card_h + 10.0, num_rows, |ui, row_range| {
-                for row in row_range {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        for col in 0..cols {
-                            let idx = row * cols + col;
-                            if idx >= pool.len() {
-                                break;
-                            }
-                            let f = &pool[idx];
-                            let is_sel = selected.contains(&f.path);
-                            let (rect, resp0) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                            let resp = resp0.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_filled(rect, 10, if is_sel { ACCENT_BG } else { Color32::WHITE });
-                            ui.painter().rect_stroke(rect, 10, Stroke::new(1.0, if is_sel { ACCENT } else { BORDER }), egui::StrokeKind::Inside);
-
-                            let side = card_w - 10.0;
-                            let img_rect = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, side / 2.0 + 5.0), Vec2::new(side, side));
-                            self.paint_photo_content(ui, f, img_rect, 10, &serial);
-
-                            let cb_center = Pos2::new(img_rect.right() - 15.0, img_rect.top() + 15.0);
-                            let cb_rect = Rect::from_center_size(cb_center, Vec2::new(CHECK_RADIUS * 2.6, CHECK_RADIUS * 2.6));
-                            if is_sel || resp.hovered() || !selected.is_empty() {
-                                paint_check_badge(ui, cb_center, is_sel);
-                            }
-
-                            let max_chars = ((card_w / 11.0) as usize).max(5);
-                            let label: String = if f.name.chars().count() > max_chars {
-                                format!("{}...", f.name.chars().take(max_chars.saturating_sub(3)).collect::<String>())
-                            } else {
-                                f.name.clone()
-                            };
-                            ui.painter().text(Pos2::new(rect.left() + 7.0, rect.bottom() - 30.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), TEXT_MAIN);
-                            ui.painter().text(Pos2::new(rect.left() + 7.0, rect.bottom() - 15.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(10.0), TEXT_SUB);
-
-                            let over_cb = ui.ctx().pointer_interact_pos().map(|p| cb_rect.contains(p)).unwrap_or(false);
-                            if resp.clicked() {
-                                if over_cb || ui.input(|i| i.modifiers.ctrl) {
-                                    toggle_local_sel(&mut selected, &f.path);
-                                } else {
-                                    preview_req = Some(idx);
-                                }
-                            }
-
-                            let sel_flag = is_sel;
-                            let f_path = f.path.clone();
-                            resp.context_menu(|ui| {
-                                if ui.button("预览大图").clicked() {
-                                    preview_req = Some(idx);
-                                    ui.close_menu();
-                                }
-                                if ui.button("导出到 Windows").clicked() {
-                                    export_now = if sel_flag { sel_pool_snapshot.clone() } else { vec![f.clone()] };
-                                    ui.close_menu();
-                                }
-                                if ui.button("复制文件路径").clicked() {
-                                    ui.ctx().copy_text(f_path.clone());
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("删除").clicked() {
-                                    delete_now = Some(f.clone());
-                                    ui.close_menu();
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(10.0);
+        let view_rect_opt = egui::Frame::default().fill(BG_CARD).corner_radius(12).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                let origin = ui.cursor().min;
+                let total_h = num_rows as f32 * stride_y;
+                for idx in 0..pool.len() {
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(origin.x + c as f32 * (card_w + 10.0), origin.y + r as f32 * stride_y),
+                        Vec2::new(card_w, card_h),
+                    );
+                    all_rects.push((pool[idx].path.clone(), rect));
+                    let side = card_w - 10.0;
+                    let img_right = rect.left() + 5.0 + side;
+                    let cb_center = Pos2::new(img_right - 15.0, rect.top() + 5.0 + 15.0);
+                    cb_rects.push(Rect::from_center_size(cb_center, Vec2::new(CHECK_RADIUS * 2.6, CHECK_RADIUS * 2.6)));
                 }
-            });
-        });
+
+                let view_top = viewport.min.y;
+                let view_bottom = viewport.max.y;
+                let r_start = ((view_top / stride_y).floor() as usize).min(num_rows);
+                let r_end = ((view_bottom / stride_y).ceil() as usize).saturating_add(1).min(num_rows);
+
+                for row in r_start..r_end {
+                    for col in 0..cols {
+                        let idx = row * cols + col;
+                        if idx >= pool.len() {
+                            break;
+                        }
+                        let f = &pool[idx];
+                        let rect = all_rects[idx].1;
+                        let is_sel = selected.contains(&f.path);
+                        let wid = ui.make_persistent_id(("photo_grid_card", &f.path));
+                        let resp = ui.interact(rect, wid, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(rect, 10, if is_sel { ACCENT_BG } else { Color32::WHITE });
+                        ui.painter().rect_stroke(rect, 10, Stroke::new(1.0, if is_sel { ACCENT } else { BORDER }), egui::StrokeKind::Inside);
+
+                        let side = card_w - 10.0;
+                        let img_rect = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, side / 2.0 + 5.0), Vec2::new(side, side));
+                        self.paint_photo_content(ui, f, img_rect, 10, &serial);
+
+                        let cb_center = Pos2::new(img_rect.right() - 15.0, img_rect.top() + 15.0);
+                        let cb_rect = Rect::from_center_size(cb_center, Vec2::new(CHECK_RADIUS * 2.6, CHECK_RADIUS * 2.6));
+                        if is_sel || resp.hovered() || !selected.is_empty() {
+                            paint_check_badge(ui, cb_center, is_sel);
+                        }
+
+                        let max_chars = ((card_w / 11.0) as usize).max(5);
+                        let label: String = if f.name.chars().count() > max_chars {
+                            format!("{}...", f.name.chars().take(max_chars.saturating_sub(3)).collect::<String>())
+                        } else {
+                            f.name.clone()
+                        };
+                        ui.painter().text(Pos2::new(rect.left() + 7.0, rect.bottom() - 30.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), TEXT_MAIN);
+                        ui.painter().text(Pos2::new(rect.left() + 7.0, rect.bottom() - 15.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(10.0), TEXT_SUB);
+
+                        let over_cb = ui.ctx().pointer_interact_pos().map(|p| cb_rect.contains(p)).unwrap_or(false);
+                        if resp.clicked() {
+                            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                            if over_cb {
+                                toggle_local_sel(&mut selected, &f.path);
+                                anchor = Some(f.path.clone());
+                            } else if ctrl || shift {
+                                selection::apply_click(&mut selected, &mut anchor, &all_paths, &f.path, ctrl, shift);
+                            } else {
+                                preview_req = Some(idx);
+                            }
+                        }
+                        if resp.clicked_by(egui::PointerButton::Secondary) && !selected.contains(&f.path) {
+                            selected.clear();
+                            selected.insert(f.path.clone());
+                            anchor = Some(f.path.clone());
+                        }
+
+                        let f_clone = f.clone();
+                        resp.context_menu(|ui| {
+                            let sel_now = selected.contains(&f_clone.path);
+                            if ui.button("预览大图").clicked() {
+                                preview_req = Some(idx);
+                                ui.close_menu();
+                            }
+                            if ui.button("导出到 Windows").clicked() {
+                                export_now = if sel_now { pool.iter().filter(|x| selected.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
+                                ui.close_menu();
+                            }
+                            if ui.button("复制文件路径").clicked() {
+                                ui.ctx().copy_text(f_clone.path.clone());
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("删除 (Del)").clicked() {
+                                if sel_now {
+                                    multi_delete_now = pool.iter().filter(|x| selected.contains(&x.path)).cloned().collect();
+                                } else {
+                                    delete_now = Some(f_clone.clone());
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
+                ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
+                Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
+            }).inner
+        }).inner;
+
+        self.update_marquee(ui.ctx(), view_rect_opt, &all_rects, MarqueeStart::Anywhere, &cb_rects);
 
         self.photo_tab = photo_tab;
         self.search_text = search_text;
         self.photo_grid = photo_grid;
         self.photo_album_filter = photo_album_filter;
         self.selected_files = selected;
+        self.select_anchor = anchor;
 
         if let Some(idx) = preview_req {
             self.open_preview(all_paths, idx);
@@ -364,7 +415,9 @@ impl HandShakerApp {
         if !export_now.is_empty() {
             self.export_files(export_now);
         }
-        if let Some(f) = delete_now {
+        if !multi_delete_now.is_empty() {
+            self.request_delete_files(multi_delete_now);
+        } else if let Some(f) = delete_now {
             self.request_delete_files(vec![f]);
         }
     }
@@ -527,13 +580,21 @@ impl HandShakerApp {
         }
         let total_h = y_cur.max(1.0);
 
+        let flat_paths_ordered: Vec<String> = blocks.iter().flat_map(|b| b.group.files.iter().map(|f| f.path.clone())).collect();
+        if self.select_all_requested {
+            self.select_all_requested = false;
+            self.selected_files = flat_paths_ordered.iter().cloned().collect();
+            self.select_anchor = flat_paths_ordered.last().cloned();
+        }
         let mut selected = self.selected_files.clone();
+        let mut anchor = self.select_anchor.clone();
+        let mut all_tl_rects: Vec<(String, Rect)> = Vec::with_capacity(flat_paths_ordered.len());
+        let mut tl_cb_rects: Vec<Rect> = Vec::with_capacity(flat_paths_ordered.len());
         let mut preview_flat: Option<(Vec<String>, usize)> = None;
         let mut export_now: Vec<RemoteFile> = Vec::new();
         let mut delete_now: Option<RemoteFile> = None;
         let mut select_day_idx: Option<usize> = None;
         let mut request_jump: Option<f32> = None;
-        let sel_for_ctx: Vec<RemoteFile> = self.photos.iter().filter(|x| selected.contains(&x.path)).cloned().collect();
 
         let cur_y = ui.allocate_ui_at_rect(list_rect, |ui| {
             let mut sa = egui::ScrollArea::vertical()
@@ -550,6 +611,21 @@ impl HandShakerApp {
                 let view_bottom = viewport.max.y;
                 let grid_w = (cols as f32 * tile_w) + (cols as f32 - 1.0) * gap;
                 let origin_x = origin.x + ((list_w - grid_w) * 0.5).max(0.0);
+
+                for b in &blocks {
+                    for row in 0..b.num_rows {
+                        let row_top_local = b.grid_y + row as f32 * row_h;
+                        for col in 0..cols {
+                            let idx_in_day = row * cols + col;
+                            if idx_in_day >= b.group.files.len() { break; }
+                            let tx = origin_x + col as f32 * (tile_w + gap);
+                            let t_rect = Rect::from_min_size(Pos2::new(tx, origin.y + row_top_local), Vec2::new(tile_w, tile_w));
+                            all_tl_rects.push((b.group.files[idx_in_day].path.clone(), t_rect));
+                            let cb_center = Pos2::new(t_rect.right() - 15.0, t_rect.top() + 15.0);
+                            tl_cb_rects.push(Rect::from_center_size(cb_center, Vec2::new(CHECK_RADIUS * 2.6, CHECK_RADIUS * 2.6)));
+                        }
+                    }
+                }
 
                 for (bi, b) in blocks.iter().enumerate() {
                     if b.end_y < view_top - 160.0 || b.top_y > view_bottom + 160.0 {
@@ -610,35 +686,41 @@ impl HandShakerApp {
 
                             let over_cb = ui.ctx().pointer_interact_pos().map(|p| cb_rect.contains(p)).unwrap_or(false);
                             if resp.clicked() {
-                                if over_cb || ui.input(|i| i.modifiers.ctrl) {
+                                let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                if over_cb {
                                     toggle_local_sel(&mut selected, &f.path);
+                                    anchor = Some(f.path.clone());
+                                } else if ctrl || shift {
+                                    selection::apply_click(&mut selected, &mut anchor, &flat_paths_ordered, &f.path, ctrl, shift);
                                 } else {
-                                    let flat: Vec<String> = blocks.iter().flat_map(|bb| bb.group.files.iter().map(|x| x.path.clone())).collect();
                                     let flat_idx = blocks.iter().take(bi).map(|bb| bb.group.files.len()).sum::<usize>() + idx_in_day;
-                                    preview_flat = Some((flat, flat_idx));
+                                    preview_flat = Some((flat_paths_ordered.clone(), flat_idx));
                                 }
                             }
+                            if resp.clicked_by(egui::PointerButton::Secondary) && !selected.contains(&f.path) {
+                                selected.clear();
+                                selected.insert(f.path.clone());
+                                anchor = Some(f.path.clone());
+                            }
 
-                            let sel_flag = is_sel;
                             let f_clone = f.clone();
-                            let f_path = f.path.clone();
+                            let flat_idx_pre = blocks.iter().take(bi).map(|bb| bb.group.files.len()).sum::<usize>() + idx_in_day;
                             resp.context_menu(|ui| {
+                                let sel_now = selected.contains(&f_clone.path);
                                 if ui.button("预览大图").clicked() {
-                                    let flat: Vec<String> = blocks.iter().flat_map(|bb| bb.group.files.iter().map(|x| x.path.clone())).collect();
-                                    let flat_idx = blocks.iter().take(bi).map(|bb| bb.group.files.len()).sum::<usize>() + idx_in_day;
-                                    preview_flat = Some((flat, flat_idx));
+                                    preview_flat = Some((flat_paths_ordered.clone(), flat_idx_pre));
                                     ui.close_menu();
                                 }
                                 if ui.button("导出到 Windows").clicked() {
-                                    export_now = if sel_flag { sel_for_ctx.clone() } else { vec![f_clone.clone()] };
+                                    export_now = if sel_now { self.photos.iter().filter(|x| selected.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
                                     ui.close_menu();
                                 }
                                 if ui.button("复制文件路径").clicked() {
-                                    ui.ctx().copy_text(f_path.clone());
+                                    ui.ctx().copy_text(f_clone.path.clone());
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                if ui.button("删除").clicked() {
+                                if ui.button("删除 (Del)").clicked() {
                                     delete_now = Some(f_clone.clone());
                                     ui.close_menu();
                                 }
@@ -726,6 +808,8 @@ impl HandShakerApp {
         }
 
         self.selected_files = selected;
+        self.select_anchor = anchor;
+        self.update_marquee(ui.ctx(), list_rect, &all_tl_rects, MarqueeStart::Anywhere, &tl_cb_rects);
 
         if let Some(off) = request_jump {
             self.timeline_jump_to = Some(off);

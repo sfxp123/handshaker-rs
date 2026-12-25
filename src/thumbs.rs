@@ -245,7 +245,7 @@ impl ThumbManager {
     }
 
     pub fn get(&mut self, _ctx: &egui::Context, rt: &Runtime, serial: &str, file: &RemoteFile) -> Option<TextureHandle> {
-        let key = key_for(file);
+        let key = format!("{}|{}", serial, key_for(file));
         if let Some(t) = self.cache.get(&key) {
             return Some(t.clone());
         }

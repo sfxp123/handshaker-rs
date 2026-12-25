@@ -1,6 +1,7 @@
 use crate::app::{format_ext_badge, HandShakerApp};
+use crate::interaction::MarqueeStart;
 use crate::model::{fmt_bytes, join_remote, parent_remote, sort_files, Category, RemoteFile};
-use crate::views::{segmented_tabs, small_action_button, BORDER, TEXT_MAIN, TEXT_SUB};
+use crate::views::{segmented_tabs, small_action_button, ACCENT, ACCENT_BG, ACCENT_TEXT, BORDER, TEXT_MAIN, TEXT_SUB};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 impl HandShakerApp {
@@ -102,7 +103,7 @@ impl HandShakerApp {
             if self.file_loading {
                 ui.label(RichText::new("读取中...").size(11.5).color(ACCENT_HINT));
             }
-            ui.label(RichText::new("提示：双击打开；可将电脑文件拖入窗口直接上传").size(11.0).color(TEXT_SUB));
+            ui.label(RichText::new("拖动即可框选 · Shift 连选 · Ctrl 多选 · Del 删除 · Ctrl+A 全选").size(11.0).color(ACCENT_TEXT));
         });
         ui.add_space(4.0);
 
@@ -111,6 +112,11 @@ impl HandShakerApp {
             self.file_entries.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).cloned().collect()
         };
         sort_files(&mut pool, &self.sort_by);
+
+        if self.select_all_requested {
+            self.select_all_requested = false;
+            self.apply_select_all(&pool);
+        }
 
         if self.file_view_grid {
             self.render_files_grid(ui, &pool);
@@ -124,19 +130,31 @@ impl HandShakerApp {
         if n == "dcim" { "folder_camera" } else if n.contains("picture") { "folder_photo" } else if n.contains("download") { "folder_download" } else if n.contains("music") { "folder_music" } else { "folder" }
     }
 
-    fn handle_file_activation(&mut self, f: &RemoteFile) {
-        if f.is_dir {
-            let p = f.path.clone();
-            self.load_file_dir(&p);
-        } else {
-            self.open_file_on_pc(&f.path, &f.name);
+    fn paint_file_list_row(&self, ui: &egui::Ui, rect: Rect, f: &RemoteFile, sel: bool, hovered: bool, avail_w: f32) {
+        ui.painter().rect_filled(rect, 6, if sel { ACCENT_BG } else if hovered { Color32::from_rgb(243, 245, 250) } else { Color32::WHITE });
+        if sel {
+            ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, Color32::from_rgb(245, 206, 130)), egui::StrokeKind::Inside);
         }
+        if f.is_dir {
+            let key = self.folder_icon_key(f);
+            self.icons.paint(ui, key, Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::new(24.0, 24.0)));
+        } else {
+            self.draw_ext_badge(ui, rect.left_center() + Vec2::new(18.0, 0.0), f);
+        }
+        let max_name = ((avail_w - 430.0) / 8.0).max(12.0) as usize;
+        let name = if f.name.chars().count() > max_name {
+            format!("{}…", f.name.chars().take(max_name - 1).collect::<String>())
+        } else { f.name.clone() };
+        ui.painter().text(Pos2::new(rect.left() + 34.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.5), TEXT_MAIN);
+        ui.painter().text(Pos2::new(rect.right() - 380.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "文件夹".to_string() } else { format_ext_badge(f) }, egui::FontId::proportional(11.5), TEXT_SUB);
+        ui.painter().text(Pos2::new(rect.right() - 270.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "-".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(11.5), TEXT_SUB);
+        ui.painter().text(Pos2::new(rect.right() - 150.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(11.5), TEXT_SUB);
     }
 
     fn render_files_list(&mut self, ui: &mut egui::Ui, pool: &[RemoteFile]) {
         let row_h = 34.0;
         let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
-        ui.painter().rect_filled(hrect, 0, Color32::from_rgb(240, 240, 235));
+        ui.painter().rect_filled(hrect, 6, Color32::from_rgb(240, 242, 247));
         ui.painter().text(Pos2::new(hrect.left() + 32.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "名称", egui::FontId::proportional(11.5), TEXT_SUB);
         ui.painter().text(Pos2::new(hrect.right() - 380.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "种类", egui::FontId::proportional(11.5), TEXT_SUB);
         ui.painter().text(Pos2::new(hrect.right() - 270.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "大小", egui::FontId::proportional(11.5), TEXT_SUB);
@@ -148,63 +166,77 @@ impl HandShakerApp {
             return;
         }
 
+        let ordered_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
         let mut enter_dir: Option<String> = None;
         let mut open_file: Option<(String, String)> = None;
         let mut rename_file: Option<RemoteFile> = None;
         let mut export_files: Vec<RemoteFile> = Vec::new();
         let mut delete_files: Vec<RemoteFile> = Vec::new();
+        let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, pool.len(), |ui, range| {
-            for i in range {
-                let f = &pool[i];
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h - 1.0), Sense::click());
-                let sel = self.selected_files.contains(&f.path);
-                ui.painter().rect_filled(rect, 2, if sel { Color32::from_rgb(226, 238, 253) } else if resp.hovered() { Color32::from_rgb(245, 247, 250) } else { Color32::WHITE });
-                if f.is_dir {
-                    let key = self.folder_icon_key(f);
-                    self.icons.paint(ui, key, Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::new(24.0, 24.0)));
-                } else {
-                    self.draw_ext_badge(ui, rect.left_center() + Vec2::new(18.0, 0.0), f);
+        let view_rect = egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            let origin = ui.cursor().min;
+            let total_h = pool.len() as f32 * row_h;
+            for (i, f) in pool.iter().enumerate() {
+                all_rects.push((
+                    f.path.clone(),
+                    Rect::from_min_size(Pos2::new(origin.x, origin.y + i as f32 * row_h), Vec2::new(avail_w, row_h - 1.0)),
+                ));
+            }
+            let view_top = viewport.min.y;
+            let view_bottom = viewport.max.y;
+            for i in 0..pool.len() {
+                let top_local = i as f32 * row_h;
+                if top_local + row_h < view_top || top_local > view_bottom {
+                    continue;
                 }
-                let max_name = ((avail_w - 430.0) / 8.0).max(12.0) as usize;
-                let name = if f.name.chars().count() > max_name {
-                    format!("{}…", f.name.chars().take(max_name - 1).collect::<String>())
-                } else { f.name.clone() };
-                ui.painter().text(Pos2::new(rect.left() + 34.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.5), TEXT_MAIN);
-                ui.painter().text(Pos2::new(rect.right() - 380.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "文件夹".to_string() } else { format_ext_badge(f) }, egui::FontId::proportional(11.5), TEXT_SUB);
-                ui.painter().text(Pos2::new(rect.right() - 270.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, if f.is_dir { "-".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(11.5), TEXT_SUB);
-                ui.painter().text(Pos2::new(rect.right() - 150.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, f.date_string(), egui::FontId::proportional(11.5), TEXT_SUB);
+                let f = &pool[i];
+                let rect = all_rects[i].1;
+                let sel = self.selected_files.contains(&f.path);
+                let wid = ui.make_persistent_id(("files_list_row", &f.path));
+                let resp = ui.interact(rect, wid, Sense::click());
+                self.paint_file_list_row(ui, rect, f, sel, resp.hovered(), avail_w);
 
                 if resp.double_clicked() {
                     if f.is_dir { enter_dir = Some(f.path.clone()); } else { open_file = Some((f.path.clone(), f.name.clone())); }
                 } else if resp.clicked() {
-                    self.toggle_select(&f.path, ui.input(|i| i.modifiers.ctrl || i.modifiers.shift));
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                    self.handle_click_select(&ordered_paths, &f.path, ctrl, shift);
                 }
+                if resp.clicked_by(egui::PointerButton::Secondary) && !self.selected_files.contains(&f.path) {
+                    self.handle_click_select(&ordered_paths, &f.path, false, false);
+                }
+                let f_clone = f.clone();
                 resp.context_menu(|ui| {
-                    if ui.button(if f.is_dir { "打开文件夹" } else { "在电脑打开" }).clicked() {
-                        if f.is_dir { enter_dir = Some(f.path.clone()); } else { open_file = Some((f.path.clone(), f.name.clone())); }
+                    let sel_now = self.selected_files.contains(&f_clone.path);
+                    if ui.button(if f_clone.is_dir { "打开文件夹" } else { "在电脑打开" }).clicked() {
+                        if f_clone.is_dir { enter_dir = Some(f_clone.path.clone()); } else { open_file = Some((f_clone.path.clone(), f_clone.name.clone())); }
                         ui.close_menu();
                     }
                     if ui.button("导出到 Windows").clicked() {
-                        export_files = if sel { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f.clone()] };
+                        export_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
                         ui.close_menu();
                     }
                     if ui.button("重命名").clicked() {
-                        rename_file = Some(f.clone());
+                        rename_file = Some(f_clone.clone());
                         ui.close_menu();
                     }
                     if ui.button("复制完整路径").clicked() {
-                        ui.ctx().copy_text(f.path.clone());
+                        ui.ctx().copy_text(f_clone.path.clone());
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("删除").clicked() {
-                        delete_files = if sel { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f.clone()] };
+                    if ui.button("删除 (Del)").clicked() {
+                        delete_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
                         ui.close_menu();
                     }
                 });
             }
-        });
+            ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
+            Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
+        }).inner;
+
+        self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
 
         if let Some(d) = enter_dir { self.load_file_dir(&d); }
         if let Some((p, n)) = open_file { self.open_file_on_pc(&p, &n); }
@@ -220,42 +252,102 @@ impl HandShakerApp {
         }
         let card_w = 128.0;
         let card_h = 122.0;
+        let stride_y = card_h + 10.0;
         let avail_w = ui.available_width();
         let cols = ((avail_w / (card_w + 10.0)).floor() as usize).max(1);
         let rows = (pool.len() + cols - 1) / cols;
+        let ordered_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
+
         let mut enter_dir: Option<String> = None;
         let mut open_file: Option<(String, String)> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, card_h + 10.0, rows, |ui, range| {
-            for r in range {
-                ui.horizontal(|ui| {
-                    for c in 0..cols {
-                        let idx = r * cols + c;
-                        if idx >= pool.len() { break; }
-                        let f = &pool[idx];
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                        let sel = self.selected_files.contains(&f.path);
-                        ui.painter().rect_filled(rect, 6, if sel { Color32::from_rgb(226, 238, 253) } else if resp.hovered() { Color32::from_rgb(244, 247, 252) } else { Color32::WHITE });
-                        if f.is_dir {
-                            let key = self.folder_icon_key(f);
-                            self.icons.paint(ui, key, Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 40.0), Vec2::new(52.0, 52.0)));
-                        } else {
-                            self.draw_ext_badge_big(ui, rect.center_top() + Vec2::new(0.0, 40.0), f);
-                        }
-                        let name: String = if f.name.chars().count() > 11 { format!("{}…", f.name.chars().take(10).collect::<String>()) } else { f.name.clone() };
-                        ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 38.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), TEXT_MAIN);
-                        ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 18.0), egui::Align2::CENTER_CENTER, if f.is_dir { "文件夹".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(10.5), TEXT_SUB);
-                        if resp.double_clicked() {
-                            if f.is_dir { enter_dir = Some(f.path.clone()); } else { open_file = Some((f.path.clone(), f.name.clone())); }
-                        } else if resp.clicked() {
-                            self.toggle_select(&f.path, ui.input(|i| i.modifiers.ctrl || i.modifiers.shift));
-                        }
-                    }
-                });
-                ui.add_space(10.0);
+        let mut rename_file: Option<RemoteFile> = None;
+        let mut export_files: Vec<RemoteFile> = Vec::new();
+        let mut delete_files: Vec<RemoteFile> = Vec::new();
+        let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(pool.len());
+
+        let view_rect = egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            let origin = ui.cursor().min;
+            let total_h = rows as f32 * stride_y;
+            for idx in 0..pool.len() {
+                let r = idx / cols;
+                let c = idx % cols;
+                all_rects.push((
+                    pool[idx].path.clone(),
+                    Rect::from_min_size(Pos2::new(origin.x + c as f32 * (card_w + 10.0), origin.y + r as f32 * stride_y), Vec2::new(card_w, card_h)),
+                ));
             }
-        });
+            let view_top = viewport.min.y;
+            let view_bottom = viewport.max.y;
+            let r_start = ((view_top / stride_y).floor() as usize).min(rows);
+            let r_end = ((view_bottom / stride_y).ceil() as usize).saturating_add(1).min(rows);
+            for r in r_start..r_end {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx >= pool.len() { break; }
+                    let f = &pool[idx];
+                    let rect = all_rects[idx].1;
+                    let sel = self.selected_files.contains(&f.path);
+                    let wid = ui.make_persistent_id(("files_grid_card", &f.path));
+                    let resp = ui.interact(rect, wid, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(rect, 8, if sel { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(246, 247, 252) } else { Color32::WHITE });
+                    ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, if sel { ACCENT } else { BORDER }), egui::StrokeKind::Inside);
+                    if f.is_dir {
+                        let key = self.folder_icon_key(f);
+                        self.icons.paint(ui, key, Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 40.0), Vec2::new(52.0, 52.0)));
+                    } else {
+                        self.draw_ext_badge_big(ui, rect.center_top() + Vec2::new(0.0, 40.0), f);
+                    }
+                    let name: String = if f.name.chars().count() > 11 { format!("{}…", f.name.chars().take(10).collect::<String>()) } else { f.name.clone() };
+                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 38.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), TEXT_MAIN);
+                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 18.0), egui::Align2::CENTER_CENTER, if f.is_dir { "文件夹".into() } else { fmt_bytes(f.size) }, egui::FontId::proportional(10.5), TEXT_SUB);
+
+                    if resp.double_clicked() {
+                        if f.is_dir { enter_dir = Some(f.path.clone()); } else { open_file = Some((f.path.clone(), f.name.clone())); }
+                    } else if resp.clicked() {
+                        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                        self.handle_click_select(&ordered_paths, &f.path, ctrl, shift);
+                    }
+                    if resp.clicked_by(egui::PointerButton::Secondary) && !self.selected_files.contains(&f.path) {
+                        self.handle_click_select(&ordered_paths, &f.path, false, false);
+                    }
+                    let f_clone = f.clone();
+                    resp.context_menu(|ui| {
+                        let sel_now = self.selected_files.contains(&f_clone.path);
+                        if ui.button(if f_clone.is_dir { "打开文件夹" } else { "在电脑打开" }).clicked() {
+                            if f_clone.is_dir { enter_dir = Some(f_clone.path.clone()); } else { open_file = Some((f_clone.path.clone(), f_clone.name.clone())); }
+                            ui.close_menu();
+                        }
+                        if ui.button("导出到 Windows").clicked() {
+                            export_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
+                            ui.close_menu();
+                        }
+                        if ui.button("重命名").clicked() {
+                            rename_file = Some(f_clone.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("复制完整路径").clicked() {
+                            ui.ctx().copy_text(f_clone.path.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("删除 (Del)").clicked() {
+                            delete_files = if sel_now { pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect() } else { vec![f_clone.clone()] };
+                            ui.close_menu();
+                        }
+                    });
+                }
+            }
+            ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
+            Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
+        }).inner;
+
+        self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
+
         if let Some(d) = enter_dir { self.load_file_dir(&d); }
         if let Some((p, n)) = open_file { self.open_file_on_pc(&p, &n); }
+        if let Some(f) = rename_file { self.run_input_dialog_rename(&f); }
+        if !export_files.is_empty() { self.export_files(export_files); }
+        if !delete_files.is_empty() { self.request_delete_files(delete_files); }
     }
 
     fn draw_ext_badge(&self, ui: &egui::Ui, center: Pos2, f: &RemoteFile) {

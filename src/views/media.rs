@@ -1,7 +1,8 @@
 use crate::app::{format_ext_badge, HandShakerApp};
+use crate::interaction::MarqueeStart;
 use crate::model::{fmt_bytes, parent_remote, sort_files, RemoteFile, SortBy};
-use crate::views::{segmented_tabs, small_action_button, BORDER, TEXT_MAIN, TEXT_SUB};
-use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Vec2};
+use crate::views::{segmented_tabs, small_action_button, ACCENT_BG, BORDER, TEXT_MAIN, TEXT_SUB};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::BTreeMap;
 
 fn filter_pool(pool: &[RemoteFile], query: &str) -> Vec<RemoteFile> {
@@ -104,6 +105,7 @@ impl HandShakerApp {
         ui.add_space(8.0);
 
         if self.music_tab == 1 && self.music_folder_filter.is_none() {
+            self.select_all_requested = false;
             let mut folders: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
             for f in &self.music {
                 folders.entry(parent_remote(&f.path)).or_default().push(f.clone());
@@ -201,6 +203,10 @@ impl HandShakerApp {
     }
 
     fn render_media_table(&mut self, ui: &mut egui::Ui, pool: &[RemoteFile], is_video: bool) {
+        if self.select_all_requested {
+            self.select_all_requested = false;
+            self.apply_select_all(pool);
+        }
         if pool.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
@@ -212,23 +218,41 @@ impl HandShakerApp {
         let n = pool.len();
         // Header
         let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
-        ui.painter().rect_filled(hrect, 0.0, Color32::from_rgb(240, 240, 235));
+        ui.painter().rect_filled(hrect, 0.0, Color32::from_rgb(240, 242, 247));
         ui.painter().text(Pos2::new(hrect.left() + 36.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "名称", egui::FontId::proportional(11.5), TEXT_SUB);
         ui.painter().text(Pos2::new(hrect.right() - 300.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "时长", egui::FontId::proportional(11.5), TEXT_SUB);
         ui.painter().text(Pos2::new(hrect.right() - 200.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "大小", egui::FontId::proportional(11.5), TEXT_SUB);
         ui.painter().text(Pos2::new(hrect.right() - 130.0, hrect.top() + 5.0), egui::Align2::LEFT_TOP, "修改日期", egui::FontId::proportional(11.5), TEXT_SUB);
 
         let avail_w = hrect.width();
+        let ordered_paths: Vec<String> = pool.iter().map(|f| f.path.clone()).collect();
         let mut open_file: Option<(String, String)> = None;
         let mut export_files: Vec<RemoteFile> = Vec::new();
-        let mut delete_file: Option<RemoteFile> = None;
+        let mut delete_files: Vec<RemoteFile> = Vec::new();
+        let mut all_rects: Vec<(String, Rect)> = Vec::with_capacity(n);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, n, |ui, range| {
-            for i in range {
+        let view_rect = egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            let origin = ui.cursor().min;
+            let total_h = n as f32 * row_h;
+            for (i, f) in pool.iter().enumerate() {
+                all_rects.push((
+                    f.path.clone(),
+                    Rect::from_min_size(Pos2::new(origin.x, origin.y + i as f32 * row_h), Vec2::new(avail_w, row_h - 2.0)),
+                ));
+            }
+            let view_top = viewport.min.y;
+            let view_bottom = viewport.max.y;
+            for i in 0..n {
+                let top_local = i as f32 * row_h;
+                if top_local + row_h < view_top || top_local > view_bottom {
+                    continue;
+                }
                 let f = &pool[i];
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h - 2.0), Sense::click());
+                let rect = all_rects[i].1;
                 let sel = self.selected_files.contains(&f.path);
-                ui.painter().rect_filled(rect, 3, if sel { Color32::from_rgb(226, 238, 253) } else if resp.hovered() { Color32::from_rgb(245, 247, 250) } else { Color32::WHITE });
+                let wid = ui.make_persistent_id(("media_table_row", &f.path));
+                let resp = ui.interact(rect, wid, Sense::click());
+                ui.painter().rect_filled(rect, 6, if sel { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(243, 245, 250) } else { Color32::WHITE });
                 ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.5, Color32::from_rgb(238, 238, 234)));
 
                 if is_video {
@@ -250,31 +274,43 @@ impl HandShakerApp {
                 if resp.double_clicked() {
                     open_file = Some((f.path.clone(), f.name.clone()));
                 } else if resp.clicked() {
-                    self.toggle_select(&f.path, ui.input(|i| i.modifiers.ctrl || i.modifiers.shift));
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                    self.handle_click_select(&ordered_paths, &f.path, ctrl, shift);
                 }
+                if resp.clicked_by(egui::PointerButton::Secondary) && !self.selected_files.contains(&f.path) {
+                    self.handle_click_select(&ordered_paths, &f.path, false, false);
+                }
+                let f_clone = f.clone();
                 resp.context_menu(|ui| {
-                    if ui.button(if is_video { "在电脑播放" } else { "在电脑播放" }).clicked() {
-                        open_file = Some((f.path.clone(), f.name.clone()));
+                    let sel_now = self.selected_files.contains(&f_clone.path);
+                    if ui.button("在电脑播放").clicked() {
+                        open_file = Some((f_clone.path.clone(), f_clone.name.clone()));
                         ui.close_menu();
                     }
                     if ui.button("导出到 Windows").clicked() {
-                        export_files = if sel {
+                        export_files = if sel_now {
                             pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect()
-                        } else { vec![f.clone()] };
+                        } else { vec![f_clone.clone()] };
                         ui.close_menu();
                     }
                     if ui.button("复制路径").clicked() {
-                        ui.ctx().copy_text(f.path.clone());
+                        ui.ctx().copy_text(f_clone.path.clone());
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("删除").clicked() {
-                        delete_file = Some(f.clone());
+                    if ui.button("删除 (Del)").clicked() {
+                        delete_files = if sel_now {
+                            pool.iter().filter(|x| self.selected_files.contains(&x.path)).cloned().collect()
+                        } else { vec![f_clone.clone()] };
                         ui.close_menu();
                     }
                 });
             }
-        });
+            ui.advance_cursor_after_rect(Rect::from_min_size(origin, Vec2::new(avail_w, total_h)));
+            Rect::from_min_max(Pos2::new(origin.x, origin.y + view_top), Pos2::new(origin.x + avail_w, origin.y + view_bottom))
+        }).inner;
+
+        self.update_marquee(ui.ctx(), view_rect, &all_rects, MarqueeStart::Anywhere, &[]);
 
         if let Some((p, n)) = open_file {
             self.open_file_on_pc(&p, &n);
@@ -282,8 +318,8 @@ impl HandShakerApp {
         if !export_files.is_empty() {
             self.export_files(export_files);
         }
-        if let Some(f) = delete_file {
-            self.request_delete_files(vec![f]);
+        if !delete_files.is_empty() {
+            self.request_delete_files(delete_files);
         }
     }
 }

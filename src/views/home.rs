@@ -141,7 +141,8 @@ impl HandShakerApp {
     }
 
     fn select_device_refresh(&mut self, serial: String) {
-        // Reload summary & media by re-selecting through a clean generation bump.
+        // Full refresh: discard cached snapshot for this serial and reload from scratch.
+        self.device_cache.remove(&serial);
         self.selected_serial = None;
         self.select_device(&serial);
     }

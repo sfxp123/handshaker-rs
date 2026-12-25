@@ -3,8 +3,10 @@
 mod adb;
 mod app;
 mod audio;
+mod interaction;
 mod mirror;
 mod model;
+mod selection;
 mod thumbs;
 mod timeline;
 mod views;
@@ -214,6 +216,7 @@ fn main() -> eframe::Result<()> {
         .with_title("HandShaker File Manager - Rust")
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([980.0, 660.0])
+        .with_resizable(true)
         .with_decorations(false)
         .with_app_id("HandShakerRust");
     if let Some(ic) = icon {

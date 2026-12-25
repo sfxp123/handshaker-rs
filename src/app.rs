@@ -1,11 +1,12 @@
 use crate::adb::{self, MediaKind, Runtime};
 use crate::mirror::{self, ControlCmd, MirrorConfig, MirrorEvent, MirrorSession};
 use crate::model::*;
+use crate::selection::MarqueeDrag;
 use crate::thumbs::{key_for, IconBank, ThumbManager};
 use crate::views::{self, ACCENT, ACCENT_BG, ACCENT_TEXT, BG_MAIN, BG_SIDEBAR, BG_TITLE, BORDER, TEXT_MAIN, TEXT_SUB};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -65,6 +66,59 @@ pub(crate) struct InputDialog {
     pub hint: String,
     pub value: String,
     pub action: InputAction,
+}
+
+/// Per-device browsing snapshot so multiple connected phones can be switched instantly
+/// without losing each phone's directory, media lists or selection.
+#[derive(Clone, Debug)]
+pub struct DeviceCache {
+    pub summary: PhoneSummary,
+    pub photos: Vec<RemoteFile>,
+    pub videos: Vec<RemoteFile>,
+    pub music: Vec<RemoteFile>,
+    pub apps: Vec<AppEntry>,
+    pub photos_error: Option<String>,
+    pub file_path: String,
+    pub file_path_input: String,
+    pub file_entries: Vec<RemoteFile>,
+    pub selected_files: HashSet<String>,
+    pub select_anchor: Option<String>,
+    pub category: Category,
+    pub photo_tab: usize,
+    pub photo_album_filter: Option<String>,
+    pub timeline_scale: usize,
+    pub timeline_scope: Option<(i32, u32)>,
+    pub search_text: String,
+    pub video_tab: usize,
+    pub music_tab: usize,
+    pub music_folder_filter: Option<String>,
+}
+
+impl Default for DeviceCache {
+    fn default() -> Self {
+        Self {
+            summary: PhoneSummary::default(),
+            photos: Vec::new(),
+            videos: Vec::new(),
+            music: Vec::new(),
+            apps: Vec::new(),
+            photos_error: None,
+            file_path: "/sdcard".into(),
+            file_path_input: "/sdcard".into(),
+            file_entries: Vec::new(),
+            selected_files: HashSet::new(),
+            select_anchor: None,
+            category: Category::Home,
+            photo_tab: 0,
+            photo_album_filter: None,
+            timeline_scale: 0,
+            timeline_scope: None,
+            search_text: String::new(),
+            video_tab: 0,
+            music_tab: 0,
+            music_folder_filter: None,
+        }
+    }
 }
 
 pub struct HandShakerApp {
@@ -168,6 +222,14 @@ pub struct HandShakerApp {
     pub pending_clipboard: Option<String>,
     pub manual_disconnect: bool,
     pub auto_mirror_requested: bool,
+
+    pub select_anchor: Option<String>,
+    pub marquee: Option<MarqueeDrag>,
+    pub select_all_requested: bool,
+    pub device_cache: HashMap<String, DeviceCache>,
+    pub device_switcher_open: bool,
+    pub switcher_anchor_rect: Rect,
+    pub ui_zoom: f32,
 }
 
 impl HandShakerApp {
@@ -213,6 +275,15 @@ impl HandShakerApp {
         let mut preset = 1usize;
         if let Some(s) = &cc.storage {
             preset = s.get_string("mirror_preset").and_then(|v| v.parse().ok()).unwrap_or(1);
+        }
+        let saved_zoom = cc
+            .storage
+            .and_then(|s| s.get_string("ui_zoom"))
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|z| z.clamp(0.8, 1.6))
+            .unwrap_or(1.0);
+        if (saved_zoom - 1.0).abs() > 0.001 {
+            ctx.set_zoom_factor(saved_zoom);
         }
 
         let os_clipboard = arboard::Clipboard::new().ok();
@@ -306,6 +377,13 @@ impl HandShakerApp {
             pending_clipboard: None,
             manual_disconnect: false,
             auto_mirror_requested: false,
+            select_anchor: None,
+            marquee: None,
+            select_all_requested: false,
+            device_cache: HashMap::new(),
+            device_switcher_open: false,
+            switcher_anchor_rect: Rect::NOTHING,
+            ui_zoom: saved_zoom,
         })
     }
 
@@ -396,30 +474,140 @@ impl HandShakerApp {
     }
 
     pub fn select_device(&mut self, serial: &str) {
+        self.switch_device_to(serial);
+    }
+
+    pub fn device_label(&self, serial: &str) -> String {
+        if let Some(d) = self.devices.iter().find(|d| d.serial == serial) {
+            if !d.model.is_empty() {
+                return format!("{} ({})", d.model, d.serial);
+            }
+        }
+        serial.to_string()
+    }
+
+    /// Switch the active phone without disconnecting any other connected phones.
+    /// Each phone's browsing state is cached and restored on return; if a live mirror
+    /// session was running it automatically restarts on the newly selected phone.
+    pub fn switch_device_to(&mut self, serial: &str) {
         if self.selected_serial.as_deref() == Some(serial) {
             return;
         }
+        let resume_mirror = self.mirror_state != MirrorState::Stopped && self.mirror_has_video;
         self.stop_mirror();
+        self.stash_current_device();
+
+        self.preview_photo = None;
+        self.confirm_dialog = None;
+        self.input_dialog = None;
+        self.marquee = None;
+        self.select_anchor = None;
+        self.select_all_requested = false;
+        self.device_switcher_open = false;
+
         self.device_gen += 1;
         let gen = self.device_gen;
+        self.file_req_id = self.file_req_counter.fetch_add(1, Ordering::Relaxed);
         self.selected_serial = Some(serial.to_string());
         self.manual_disconnect = false;
-        self.category = Category::Home;
-        self.summary = PhoneSummary { serial: serial.to_string(), ..Default::default() };
-        self.photos.clear();
-        self.videos.clear();
-        self.music.clear();
-        self.apps.clear();
-        self.file_entries.clear();
-        self.selected_files.clear();
-        self.photo_album_filter = None;
-        self.music_folder_filter = None;
-        self.summary_loading = true;
-        self.loading_photos = true;
-        self.loading_videos = true;
-        self.loading_music = true;
-        self.loading_apps = true;
 
+        if let Some(c) = self.device_cache.remove(serial) {
+            self.summary = c.summary;
+            self.summary.serial = serial.to_string();
+            self.photos = c.photos;
+            self.videos = c.videos;
+            self.music = c.music;
+            self.apps = c.apps;
+            self.photos_error = c.photos_error;
+            self.file_path = c.file_path;
+            self.file_path_input = c.file_path_input;
+            self.file_entries = c.file_entries;
+            self.selected_files = c.selected_files;
+            self.select_anchor = c.select_anchor;
+            self.category = c.category;
+            self.photo_tab = c.photo_tab;
+            self.photo_album_filter = c.photo_album_filter;
+            self.timeline_scale = c.timeline_scale;
+            self.timeline_scope = c.timeline_scope;
+            self.search_text = c.search_text;
+            self.video_tab = c.video_tab;
+            self.music_tab = c.music_tab;
+            self.music_folder_filter = c.music_folder_filter;
+            self.file_loading = false;
+            self.loading_photos = false;
+            self.loading_videos = false;
+            self.loading_music = false;
+            self.loading_apps = false;
+            // Show cached content instantly, then refresh quietly in the background.
+            self.spawn_initial_device_load(serial, gen);
+            if self.file_entries.is_empty() {
+                let p = if self.file_path.is_empty() { "/sdcard".into() } else { self.file_path.clone() };
+                self.load_file_dir(&p);
+            }
+        } else {
+            self.category = Category::Home;
+            self.summary = PhoneSummary { serial: serial.to_string(), ..Default::default() };
+            self.photos.clear();
+            self.videos.clear();
+            self.music.clear();
+            self.apps.clear();
+            self.file_entries.clear();
+            self.file_path = "/sdcard".into();
+            self.file_path_input = "/sdcard".into();
+            self.selected_files.clear();
+            self.photo_album_filter = None;
+            self.music_folder_filter = None;
+            self.photo_tab = 0;
+            self.video_tab = 0;
+            self.music_tab = 0;
+            self.timeline_scale = 0;
+            self.timeline_scope = None;
+            self.search_text.clear();
+            self.photos_error = None;
+            self.file_loading = false;
+            self.summary_loading = true;
+            self.loading_photos = true;
+            self.loading_videos = true;
+            self.loading_music = true;
+            self.loading_apps = true;
+            self.spawn_initial_device_load(serial, gen);
+        }
+
+        let label = self.device_label(serial);
+        self.set_status(format!("当前设备：{}（多台可同时在线，点顶部切换栏一键换机）", label));
+        if resume_mirror {
+            self.start_mirror(true);
+        }
+    }
+
+    fn stash_current_device(&mut self) {
+        let Some(serial) = self.selected_serial.clone() else { return };
+        let cache = DeviceCache {
+            summary: std::mem::take(&mut self.summary),
+            photos: std::mem::take(&mut self.photos),
+            videos: std::mem::take(&mut self.videos),
+            music: std::mem::take(&mut self.music),
+            apps: std::mem::take(&mut self.apps),
+            photos_error: self.photos_error.take(),
+            file_path: std::mem::take(&mut self.file_path),
+            file_path_input: std::mem::take(&mut self.file_path_input),
+            file_entries: std::mem::take(&mut self.file_entries),
+            selected_files: std::mem::take(&mut self.selected_files),
+            select_anchor: self.select_anchor.take(),
+            category: self.category,
+            photo_tab: self.photo_tab,
+            photo_album_filter: self.photo_album_filter.take(),
+            timeline_scale: self.timeline_scale,
+            timeline_scope: self.timeline_scope.take(),
+            search_text: std::mem::take(&mut self.search_text),
+            video_tab: self.video_tab,
+            music_tab: self.music_tab,
+            music_folder_filter: self.music_folder_filter.take(),
+        };
+        self.device_cache.insert(serial, cache);
+    }
+
+    fn spawn_initial_device_load(&mut self, serial: &str, gen: u64) {
         let rt = self.rt.clone();
         let serial_s = serial.to_string();
         let op_tx = self.op_tx.clone();
@@ -490,14 +678,17 @@ impl HandShakerApp {
             let _ = op_tx.send(OpMsg::Summary(gen, summary));
             cx.request_repaint();
         });
-        self.set_status(format!("已连接设备 {}，正在为你准备手机中的内容...", serial));
     }
 
     pub fn disconnect_current(&mut self) {
+        self.stash_current_device();
         self.manual_disconnect = true;
         self.stop_mirror();
+        self.device_switcher_open = false;
         self.device_gen += 1;
         self.selected_serial = None;
+        self.file_path = "/sdcard".into();
+        self.file_path_input = "/sdcard".into();
         self.summary = PhoneSummary::default();
         self.photos.clear();
         self.videos.clear();
@@ -514,6 +705,8 @@ impl HandShakerApp {
         if changed {
             self.thumbs.cancel_pending();
             self.selected_files.clear();
+            self.select_anchor = None;
+            self.select_all_requested = false;
             self.search_text.clear();
             if cat == Category::Photo {
                 self.timeline_jump_to = Some(0.0);
@@ -571,6 +764,8 @@ impl HandShakerApp {
         self.file_path_input = path.to_string();
         self.file_loading = true;
         self.selected_files.clear();
+        self.select_anchor = None;
+        self.marquee = None;
         let req_id = self.file_req_counter.fetch_add(1, Ordering::Relaxed);
         self.file_req_id = req_id;
         let gen = self.device_gen;
@@ -587,19 +782,6 @@ impl HandShakerApp {
 
     pub fn current_root(&self) -> &str {
         if self.category == Category::Download { "/sdcard/Download" } else { "/sdcard" }
-    }
-
-    pub fn toggle_select(&mut self, path: &str, additive: bool) {
-        if !additive {
-            if self.selected_files.len() == 1 && self.selected_files.contains(path) {
-                self.selected_files.clear();
-                return;
-            }
-            self.selected_files.clear();
-            self.selected_files.insert(path.to_string());
-        } else if !self.selected_files.insert(path.to_string()) {
-            self.selected_files.remove(path);
-        }
     }
 
     pub fn selected_from(&self, pool: &[RemoteFile]) -> Vec<RemoteFile> {
@@ -672,9 +854,15 @@ impl HandShakerApp {
             self.toast("请先选择要删除的项目");
             return;
         }
+        let dir_count = files.iter().filter(|f| f.is_dir).count();
+        let mut body = "注意：直接删除手机存储中的文件，不进入回收站，无法恢复！".to_string();
+        if dir_count > 0 {
+            body.push_str(&format!("\n其中包含 {} 个文件夹，内部所有内容也会一并删除。", dir_count));
+        }
+        body.push_str("\n\n按 Enter 确认删除，按 Esc 取消。");
         self.confirm_dialog = Some(ConfirmDialog {
             title: format!("确认要删除选中的 {} 个项目吗？", files.len()),
-            body: "注意：删除后的文件无法恢复。".into(),
+            body,
             confirm_label: "删除".into(),
             action: ConfirmAction::DeleteFiles(files),
         });
@@ -929,8 +1117,7 @@ impl HandShakerApp {
 
         while let Ok(list) = self.dev_rx.try_recv() {
             let auto_pick = if self.selected_serial.is_none() && !self.manual_disconnect {
-                let online: Vec<&DeviceEntry> = list.iter().filter(|d| d.state == "device").collect();
-                if online.len() == 1 { Some(online[0].serial.clone()) } else { None }
+                list.iter().find(|d| d.state == "device").map(|d| d.serial.clone())
             } else { None };
             self.devices = list;
             if let Some(s) = auto_pick {
@@ -940,9 +1127,19 @@ impl HandShakerApp {
                 let still = self.devices.iter().any(|d| &d.serial == cur && d.state == "device");
                 if !still {
                     self.stop_mirror();
+                    self.stash_current_device();
+                    self.preview_photo = None;
+                    self.confirm_dialog = None;
+                    self.input_dialog = None;
                     self.selected_serial = None;
                     self.device_gen += 1;
-                    self.toast("当前设备已离线或断开 ADB 连接");
+                    let next_online = self.devices.iter().find(|d| d.state == "device").map(|d| d.serial.clone());
+                    if let Some(next) = next_online {
+                        self.toast(format!("当前设备已离线，自动切换到 {}", self.device_label(&next)));
+                        self.switch_device_to(&next);
+                    } else {
+                        self.toast("当前设备已离线或断开 ADB 连接");
+                    }
                 }
             }
         }
@@ -995,7 +1192,7 @@ impl HandShakerApp {
                         self.wifi_input = addr.clone();
                         if addr.contains(':') { self.rt.add_known_wireless(&addr); }
                         self.select_device(&addr);
-                        self.toast(format!("已连接到 {}", addr));
+                        self.toast(format!("已连接并切换到 {}", addr));
                     }
                     Err(e) => {
                         self.toast(format!("连接 {} 失败: {}", addr, e));
@@ -1179,23 +1376,74 @@ impl HandShakerApp {
                     self.show_settings = !self.show_settings;
                 }
 
-                let drag_rect = Rect::from_min_max(logo_rect.right_top() + Vec2::new(160.0, 0.0), help_r.left_bottom());
-                let drag_r = ui.interact(drag_rect, egui::Id::new("win_drag"), Sense::click_and_drag());
-                if drag_r.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-                if drag_r.double_clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                }
-
-                // Subtitle in center of drag area
-                painter.text(
-                    drag_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    self.serial().unwrap_or("HandShaker File Manager"),
-                    egui::FontId::proportional(12.0),
-                    TEXT_SUB,
+                let drag_outer = Rect::from_min_max(
+                    Pos2::new(logo_rect.right_top().x + 160.0, rect.top() + 6.0),
+                    help_r.left_bottom(),
                 );
+                self.switcher_anchor_rect = Rect::NOTHING;
+
+                let attach_drag = |ui: &mut egui::Ui, r: Rect, id: &str| {
+                    if r.width() > 8.0 {
+                        let resp = ui.interact(r, egui::Id::new(id), Sense::click_and_drag());
+                        if resp.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        if resp.double_clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                        }
+                    }
+                };
+
+                if self.selected_serial.is_some() && drag_outer.width() > 300.0 {
+                    let online_count = self.devices.iter().filter(|d| d.state == "device").count().max(1);
+                    let short_name = if !self.summary.model.is_empty() {
+                        self.summary.model.clone()
+                    } else {
+                        self.serial().unwrap_or("设备").to_string()
+                    };
+                    let label = if online_count > 1 {
+                        format!("{} · {} 台在线", short_name, online_count)
+                    } else {
+                        short_name.clone()
+                    };
+                    let text_w = painter.layout(label.clone(), egui::FontId::proportional(12.5), TEXT_MAIN, f32::INFINITY).size().x;
+                    let pill_w = (text_w + 58.0).clamp(176.0, (drag_outer.width() - 24.0).max(176.0)).min(drag_outer.width() - 16.0);
+                    let cx = drag_outer.center().x.clamp(
+                        drag_outer.left() + pill_w * 0.5 + 6.0,
+                        drag_outer.right() - pill_w * 0.5 - 6.0,
+                    );
+                    let pill_rect = Rect::from_center_size(Pos2::new(cx, rect.center().y), Vec2::new(pill_w, 30.0));
+                    let pr = ui.interact(pill_rect, egui::Id::new("titlebar_device_switch"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let fill = if self.device_switcher_open || pr.hovered() {
+                        Color32::from_rgb(255, 248, 232)
+                    } else {
+                        Color32::from_rgb(239, 241, 246)
+                    };
+                    painter.rect_filled(pill_rect, 15.0, fill);
+                    painter.rect_stroke(pill_rect, 15.0, Stroke::new(1.0, if self.device_switcher_open { ACCENT } else { Color32::from_rgb(214, 218, 226) }), egui::StrokeKind::Inside);
+                    painter.circle_filled(Pos2::new(pill_rect.left() + 16.0, pill_rect.center().y), 4.0, Color32::from_rgb(76, 180, 96));
+                    painter.text(Pos2::new(pill_rect.left() + 26.0, pill_rect.center().y), egui::Align2::LEFT_CENTER, &label, egui::FontId::proportional(12.5), TEXT_MAIN);
+                    let ch_y = pill_rect.center().y - 1.0;
+                    let ch_x = pill_rect.right() - 14.0;
+                    painter.line_segment([Pos2::new(ch_x - 4.0, ch_y - 2.0), Pos2::new(ch_x, ch_y + 2.0)], Stroke::new(1.4, TEXT_SUB));
+                    painter.line_segment([Pos2::new(ch_x, ch_y + 2.0), Pos2::new(ch_x + 4.0, ch_y - 2.0)], Stroke::new(1.4, TEXT_SUB));
+                    if pr.clicked() {
+                        self.device_switcher_open = !self.device_switcher_open;
+                    }
+                    self.switcher_anchor_rect = pill_rect;
+
+                    attach_drag(ui, Rect::from_min_max(drag_outer.min, Pos2::new(pill_rect.left() - 3.0, drag_outer.bottom())), "win_drag_left");
+                    attach_drag(ui, Rect::from_min_max(Pos2::new(pill_rect.right() + 3.0, drag_outer.top()), drag_outer.right_bottom()), "win_drag_right");
+                } else {
+                    attach_drag(ui, drag_outer, "win_drag");
+                    painter.text(
+                        drag_outer.center(),
+                        egui::Align2::CENTER_CENTER,
+                        self.serial().unwrap_or("HandShaker File Manager"),
+                        egui::FontId::proportional(12.0),
+                        TEXT_SUB,
+                    );
+                }
             });
     }
 
@@ -1282,7 +1530,9 @@ impl HandShakerApp {
                         format!("剩余 {}", fmt_bytes(self.summary.free_bytes))
                     } else { "读取存储中...".into() };
                     ui.painter().text(card_rect.left_top() + Vec2::new(54.0, 65.0), egui::Align2::LEFT_TOP, free_text, egui::FontId::proportional(11.0), TEXT_SUB);
-                    ui.painter().text(card_rect.right_top() + Vec2::new(-10.0, 14.0), egui::Align2::RIGHT_TOP, if self.sidebar_expanded { "▾" } else { "▸" }, egui::FontId::proportional(13.0), TEXT_SUB);
+                    if !self.sidebar_expanded {
+                        ui.painter().text(card_rect.right_top() + Vec2::new(-10.0, 14.0), egui::Align2::RIGHT_TOP, "»", egui::FontId::proportional(13.0), TEXT_SUB);
+                    }
                     if r.clicked() {
                         self.select_category(Category::Home);
                     }
@@ -1459,7 +1709,7 @@ impl HandShakerApp {
                         ui.add_space(48.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new("HandShaker Rust · 第三方实验版").size(16.0).strong());
-                            ui.label(RichText::new("版本 0.2.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
+                            ui.label(RichText::new("版本 0.3.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
                         });
                     });
                     ui.separator();
@@ -1491,7 +1741,10 @@ impl HandShakerApp {
                     ui.label("无线连接（例如已经开好 5555 端口的设备）：在首页输入 IP:5555 点连接；如果端口是随机配对端口，需先在开发者选项“无线调试”中配对。");
                     ui.add_space(6.0);
                     ui.label(RichText::new("3. 文件管理与拖拽").strong());
-                    ui.label("双击文件夹进入，双击文件自动提取到电脑缓存并用系统默认程序打开。支持右键菜单、多选导出、删除、新建文件夹、重命名。把电脑里的文件直接拖进窗口即可上传到当前目录（或上传到 Pictures/HandShaker）。");
+                    ui.label("双击文件夹进入，双击文件自动提取到电脑缓存并用系统默认程序打开。空白处拖动可框选；Shift+点击区间多选；Ctrl+点击切换多选；Ctrl+A 全选当前视图；选中后按 Del 弹出删除确认（Enter 确认 / Esc 取消），Esc 清空选择。把电脑里的文件直接拖进窗口即可上传到当前目录。");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("3.5 多设备同时连接与窗口缩放").strong());
+                    ui.label("USB 和多台无线 ADB 手机可同时在线保持连接。点击顶部标题栏中间的设备胶囊即可一键切换手机；每台手机的浏览目录、媒体列表与勾选状态独立记忆，正在投屏时切换会自动把投屏切到新手机。窗口四边和四角可拖动调整大小，Ctrl+滚轮可整体缩放界面。");
                     ui.add_space(6.0);
                     ui.label(RichText::new("4. 投屏操作").strong());
                     ui.label("左键点击/拖动 = 手指触控，滚轮 = 滚动，右键 = 返回；手机返回/主页/多任务按钮在工具栏。支持点亮/熄灭手机屏幕（适合屏幕损坏设备黑屏操控）。");
@@ -1523,6 +1776,20 @@ impl HandShakerApp {
                     ui.checkbox(&mut self.mirror_stay_awake, "投屏期间保持设备唤醒 (stay_awake)");
                     ui.checkbox(&mut self.mirror_clipboard_sync, "手机剪贴板自动同步到 Windows 剪贴板");
                     ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("界面整体缩放:");
+                        ui.add(egui::Slider::new(&mut self.ui_zoom, 0.8..=1.6).show_value(true).custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)));
+                        if ui.button("100%").clicked() {
+                            self.ui_zoom = 1.0;
+                        }
+                    });
+                    let z = ((self.ui_zoom.clamp(0.8, 1.6)) * 100.0).round() / 100.0;
+                    if (z - ctx.zoom_factor()).abs() > 0.001 {
+                        self.ui_zoom = z;
+                        ctx.set_zoom_factor(z);
+                    }
+                    ui.label(RichText::new("提示：也可直接按 Ctrl + 鼠标滚轮缩放，Ctrl + 0 恢复 100%；拖动窗口四边/四角可调整窗口大小").size(11.0).color(TEXT_SUB));
+                    ui.separator();
                     if ui.button("清空缩略图缓存").clicked() {
                         self.thumbs.clear_memory();
                         self.toast("已清空缩略图缓存");
@@ -1548,6 +1815,9 @@ impl HandShakerApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        keep = false;
+                    }
                     ui.set_width(360.0);
                     ui.label(&dlg.hint);
                     let r = ui.add(egui::TextEdit::singleline(&mut dlg.value).desired_width(330.0));
@@ -1588,15 +1858,32 @@ impl HandShakerApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                if esc {
+                    keep = false;
+                } else if enter {
+                    confirmed = true;
+                    keep = false;
+                }
+                ui.set_width(380.0);
                 ui.label(&dlg.body);
-                ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(&dlg.confirm_label).clicked() {
+                ui.add_space(12.0);
+                let is_delete = matches!(dlg.action, ConfirmAction::DeleteFiles(_));
+                let bw = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(bw, 34.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let confirm_btn = if is_delete {
+                        egui::Button::new(RichText::new(&dlg.confirm_label).color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(214, 84, 74))
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(76.0, 32.0))
+                    } else {
+                        egui::Button::new(&dlg.confirm_label).min_size(Vec2::new(76.0, 32.0))
+                    };
+                    if ui.add(confirm_btn).clicked() {
                         confirmed = true;
                         keep = false;
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.add(egui::Button::new("取消").min_size(Vec2::new(68.0, 32.0))).clicked() {
                         keep = false;
                     }
                 });
@@ -1754,8 +2041,120 @@ impl HandShakerApp {
         });
     }
 
+    fn draw_device_switcher_popup(&mut self, ctx: &egui::Context) {
+        if !self.device_switcher_open {
+            return;
+        }
+        let Some(cur_ser) = self.serial().map(|s| s.to_string()) else {
+            self.device_switcher_open = false;
+            return;
+        };
+        let pos = if self.switcher_anchor_rect.width() > 10.0 {
+            Pos2::new((self.switcher_anchor_rect.center().x - 152.0).max(12.0), self.switcher_anchor_rect.bottom() + 6.0)
+        } else {
+            Pos2::new(230.0, 50.0)
+        };
+        let devs = self.devices.clone();
+        let mut wifi_txt = self.wifi_input.clone();
+        let mut switch_target: Option<String> = None;
+        let mut connect_wifi = false;
+
+        let win = egui::Window::new("device_switcher_win")
+            .id(egui::Id::new("device_switcher_win"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_pos(pos)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(216, 221, 230)))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(RichText::new("多设备同时连接 · 一键切换").size(14.0).strong().color(TEXT_MAIN));
+                ui.label(RichText::new("USB 与无线 ADB 手机会同时保持在线，切换不会断开其他设备").size(11.0).color(TEXT_SUB));
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, false]).show(ui, |ui| {
+                    if devs.is_empty() {
+                        ui.label(RichText::new("正在扫描 ADB 设备...").size(12.0).color(TEXT_SUB));
+                    }
+                    for d in &devs {
+                        if d.state != "device" {
+                            ui.label(RichText::new(format!("{} [{}] 需在手机上确认授权", d.serial, d.state)).size(11.5).color(Color32::from_rgb(205, 120, 35)));
+                            ui.add_space(4.0);
+                            continue;
+                        }
+                        let is_cur = d.serial == cur_ser;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(300.0, 52.0), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(rect, 9, if is_cur { ACCENT_BG } else if resp.hovered() { Color32::from_rgb(244, 246, 250) } else { Color32::from_rgb(250, 251, 253) });
+                        ui.painter().rect_stroke(rect, 9, Stroke::new(1.0, if is_cur { Color32::from_rgb(245, 204, 120) } else { Color32::from_rgb(232, 235, 240) }), egui::StrokeKind::Inside);
+                        ui.painter().circle_filled(Pos2::new(rect.left() + 16.0, rect.top() + 17.0), 4.0, Color32::from_rgb(76, 180, 96));
+                        let model_name = if d.model.is_empty() { "Android 设备".to_string() } else { d.model.clone() };
+                        ui.painter().text(Pos2::new(rect.left() + 26.0, rect.top() + 10.0), egui::Align2::LEFT_TOP, model_name, egui::FontId::proportional(13.0), TEXT_MAIN);
+                        ui.painter().text(Pos2::new(rect.left() + 26.0, rect.top() + 30.0), egui::Align2::LEFT_TOP, &d.serial, egui::FontId::proportional(11.0), TEXT_SUB);
+                        let tag = if is_cur { "当前设备" } else { "切换 ›" };
+                        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, tag, egui::FontId::proportional(12.0), if is_cur { ACCENT_TEXT } else { TEXT_MAIN });
+                        if resp.clicked() && !is_cur {
+                            switch_target = Some(d.serial.clone());
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(RichText::new("添加另一台无线手机（其他设备保持在线）").size(11.0).color(TEXT_SUB));
+                ui.horizontal(|ui| {
+                    let te = ui.add(egui::TextEdit::singleline(&mut wifi_txt).desired_width(206.0).hint_text("IP:端口，如 192.168.1.8:5555"));
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        connect_wifi = true;
+                    }
+                    if ui.add(egui::Button::new(RichText::new("连接").color(Color32::from_rgb(58, 40, 4)).strong()).fill(ACCENT).stroke(Stroke::NONE).corner_radius(7).min_size(Vec2::new(64.0, 28.0))).clicked() {
+                        connect_wifi = true;
+                    }
+                });
+            });
+
+        self.wifi_input = wifi_txt.clone();
+        let outer_rect = win.map(|w| w.response.rect.expand(14.0)).unwrap_or(Rect::NOTHING);
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().map(|p| !outer_rect.contains(p) && !self.switcher_anchor_rect.contains(p)).unwrap_or(false)
+        });
+        if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.device_switcher_open = false;
+        }
+        if let Some(s) = switch_target {
+            self.switch_device_to(&s);
+        }
+        if connect_wifi {
+            let addr = wifi_txt.trim().to_string();
+            if !addr.is_empty() {
+                let addr_connect = if addr.contains(':') { addr } else { format!("{}:5555", addr) };
+                self.set_status(format!("正在连接无线设备 {}...", addr_connect));
+                self.device_switcher_open = false;
+                let rt = self.rt.clone();
+                let cx = self.ctx.clone();
+                let tx = self.op_tx.clone();
+                std::thread::spawn(move || {
+                    let res = rt.connect(&addr_connect).map_err(|e| e.to_string());
+                    let _ = tx.send(OpMsg::ConnectResult(addr_connect, res));
+                    cx.request_repaint();
+                });
+            } else {
+                self.toast("请输入无线手机的 IP:端口");
+            }
+        }
+    }
+
     fn run_frame(&mut self, ctx: &egui::Context) {
         self.drain_background();
+        self.handle_global_shortcuts(ctx);
         if self.auto_mirror_requested && self.selected_serial.is_some() && self.mirror_state == crate::app::MirrorState::Stopped {
             self.auto_mirror_requested = false;
             self.start_mirror(true);
@@ -1788,8 +2187,11 @@ impl HandShakerApp {
         }
 
         self.show_modals(ctx);
+        self.draw_device_switcher_popup(ctx);
+        self.handle_window_resize(ctx);
 
         let busy = self.mirror_state != MirrorState::Stopped
+            || self.marquee.is_some()
             || self.file_loading
             || self.summary_loading
             || self.loading_photos
@@ -1809,6 +2211,7 @@ impl eframe::App for HandShakerApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("wifi_addr", self.wifi_input.clone());
         storage.set_string("mirror_preset", self.mirror_preset.to_string());
+        storage.set_string("ui_zoom", self.ui_zoom.to_string());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1823,6 +2226,32 @@ pub fn format_ext_badge(file: &RemoteFile) -> String {
 
 pub fn thumbnail_cache_key(file: &RemoteFile) -> String {
     key_for(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_cache_keeps_per_phone_browsing_isolated() {
+        let mut map: HashMap<String, DeviceCache> = HashMap::new();
+        let mut sel_a = HashSet::new();
+        sel_a.insert("/sdcard/DCIM/a.jpg".to_string());
+        map.insert(
+            "phoneA".into(),
+            DeviceCache { file_path: "/sdcard/DCIM".into(), category: Category::File, selected_files: sel_a, ..Default::default() },
+        );
+        map.insert(
+            "phoneB".into(),
+            DeviceCache { file_path: "/sdcard/Movies".into(), category: Category::Video, ..Default::default() },
+        );
+        let a = map.remove("phoneA").unwrap();
+        assert_eq!(a.file_path, "/sdcard/DCIM");
+        assert_eq!(a.category, Category::File);
+        assert!(a.selected_files.contains("/sdcard/DCIM/a.jpg"));
+        assert_eq!(map.get("phoneB").unwrap().file_path, "/sdcard/Movies");
+        assert_eq!(map.get("phoneB").unwrap().category, Category::Video);
+    }
 }
 
 #[allow(dead_code)]
