@@ -102,6 +102,30 @@ pub fn is_thumb_decodable(file: &RemoteFile) -> bool {
     matches!(file.extension().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp")
 }
 
+pub fn make_square_rounded_thumb(img: &image::DynamicImage, side: u32, radius: u32) -> image::RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let s = w.min(h).max(1);
+    let x0 = (w - s) / 2;
+    let y0 = (h - s) / 2;
+    let sq = image::imageops::crop_imm(img, x0, y0, s, s).to_image();
+    let mut rgba = image::imageops::resize(&sq, side, side, image::imageops::FilterType::Lanczos3);
+    let r = (radius.min(side / 2)) as f32;
+    let lim = side as f32 - r;
+    for y in 0..side {
+        for x in 0..side {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = (r - px).max(px - lim).max(0.0);
+            let dy = (r - py).max(py - lim).max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (r - dist).clamp(0.0, 1.0);
+            let p = rgba.get_pixel_mut(x, y);
+            p.0[3] = (p.0[3] as f32 * cov).round() as u8;
+        }
+    }
+    rgba
+}
+
 struct Job {
     key: String,
     path: String,
@@ -126,7 +150,7 @@ impl ThumbManager {
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let failed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let disk_cache = rt.cache_dir().join("thumbs");
+        let disk_cache = rt.cache_dir().join("thumbs_v2");
         let _ = std::fs::create_dir_all(&disk_cache);
 
         for _ in 0..3 {
@@ -158,7 +182,7 @@ impl ThumbManager {
                             if let Ok(bytes) = rt_clone.pull_bytes(&job.serial, &job.path) {
                                 if bytes.len() <= 40 * 1024 * 1024 {
                                     if let Ok(img) = image::load_from_memory(&bytes) {
-                                        let thumb = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(&img, 256, 256));
+                                        let thumb = image::DynamicImage::ImageRgba8(make_square_rounded_thumb(&img, 256, 20));
                                         if let Ok(mut f) = std::fs::File::create(&cache_file) {
                                             let _ = thumb.write_to(&mut std::io::BufWriter::new(&mut f), image::ImageFormat::Png);
                                         }

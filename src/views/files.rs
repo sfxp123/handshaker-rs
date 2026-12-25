@@ -31,7 +31,7 @@ impl HandShakerApp {
             let rel = cur.strip_prefix(&root).unwrap_or("").trim_matches('/');
             let mut acc = root.clone();
             let seg_root_label = if self.category == Category::Download { "下载" } else { "手机" };
-            let root_btn = egui::Button::new(RichText::new(seg_root_label).size(12.0).color(Color32::from_rgb(60, 115, 180))).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+            let root_btn = egui::Button::new(RichText::new(seg_root_label).size(12.0).color(crate::views::ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
             if ui.add(root_btn).clicked() {
                 navigate_to = Some(root.clone());
             }
@@ -39,7 +39,7 @@ impl HandShakerApp {
                 for part in rel.split('/') {
                     ui.label(RichText::new("›").size(12.0).color(TEXT_SUB));
                     acc = join_remote(&acc, part);
-                    let btn = egui::Button::new(RichText::new(part).size(12.0).color(Color32::from_rgb(60, 115, 180))).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+                    let btn = egui::Button::new(RichText::new(part).size(12.0).color(crate::views::ACCENT_TEXT)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
                     if ui.add(btn).clicked() {
                         navigate_to = Some(acc.clone());
                     }
@@ -287,4 +287,4 @@ impl HandShakerApp {
     }
 }
 
-const ACCENT_HINT: Color32 = Color32::from_rgb(78, 132, 198);
+const ACCENT_HINT: Color32 = crate::views::ACCENT_TEXT;

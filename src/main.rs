@@ -6,6 +6,7 @@ mod audio;
 mod mirror;
 mod model;
 mod thumbs;
+mod timeline;
 mod views;
 
 use eframe::egui;

@@ -197,7 +197,7 @@ impl Runtime {
     pub fn list_dir(&self, serial: &str, dir: &str) -> Result<Vec<RemoteFile>> {
         let q = sh_quote(dir);
         let script = format!(
-            "cd {q} 2>/dev/null && {{ for f in .* *; do [ \"$f\" = \".\" ] || [ \"$f\" = \"..\" ] || [ ! -e \"$f\" ] || {{ if [ -d \"$f\" ]; then t=d; else t=f; fi; stat -c \"%s|%Y|${{t}}|%n\" -- \"$f\" 2>/dev/null; }}; done; }}"
+            "cd {q} 2>/dev/null && {{ stat -L -c '%s|%Y|%f|%n' -- .* * 2>/dev/null || true; }}"
         );
         let text = self.shell_str(serial, &script)?;
         let mut files = Vec::new();
@@ -208,7 +208,7 @@ impl Runtime {
             }
             if let Some((rel, size, mtime, is_dir)) = parse_stat_line(line) {
                 let name = rel.strip_prefix("./").unwrap_or(&rel).to_string();
-                if name.is_empty() {
+                if name.is_empty() || name == "." || name == ".." {
                     continue;
                 }
                 files.push(RemoteFile {
@@ -226,7 +226,7 @@ impl Runtime {
 
     pub fn media_query(&self, serial: &str, kind: MediaKind) -> Result<Vec<RemoteFile>> {
         let (path_seg, proj) = match kind {
-            MediaKind::Image => ("images/media", "_data:_size:date_modified"),
+            MediaKind::Image => ("images/media", "_data:_size:date_modified:datetaken"),
             MediaKind::Video => ("video/media", "_data:_size:date_modified:duration"),
             MediaKind::Audio => ("audio/media", "_data:_size:date_modified:duration"),
         };
@@ -540,13 +540,18 @@ pub fn parse_stat_line(line: &str) -> Option<(String, u64, i64, bool)> {
     let mut parts = line.splitn(4, '|');
     let size: u64 = parts.next()?.trim().parse().ok()?;
     let mtime: i64 = parts.next()?.trim().parse().ok()?;
-    let kind = parts.next()?;
+    let kind = parts.next()?.trim();
     let name = parts.next()?.to_string();
-    Some((name, size, mtime, kind == "d"))
+    let is_dir = match kind {
+        "d" => true,
+        "f" => false,
+        hex => u32::from_str_radix(hex, 16).map(|m| (m & 0o170000) == 0o040000).unwrap_or(false),
+    };
+    Some((name, size, mtime, is_dir))
 }
 
 fn parse_key_values(body: &str) -> HashMap<&'static str, String> {
-    const KEYS: [&str; 4] = ["_data", "_size", "date_modified", "duration"];
+    const KEYS: [&str; 5] = ["_data", "_size", "date_modified", "duration", "datetaken"];
     let mut markers: Vec<(usize, usize, &'static str)> = Vec::new();
     for k in KEYS {
         let needle = format!(", {}=", k);
@@ -593,7 +598,13 @@ pub fn parse_media_row(line: &str) -> Option<RemoteFile> {
         return None;
     }
     let size = kv.get("_size").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mtime = kv.get("date_modified").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let date_modified = kv.get("date_modified").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let taken_ms = kv.get("datetaken").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let mtime = if (946_684_800_000..4_102_444_800_000).contains(&taken_ms) {
+        taken_ms / 1000
+    } else {
+        date_modified
+    };
     let duration_ms = kv.get("duration").and_then(|v| v.parse().ok());
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
     Some(RemoteFile {
@@ -667,6 +678,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_stat_hex_mode_and_pipe_name() {
+        let (n1, s1, _, d1) = parse_stat_line("4096|1733580965|41f8|Alarms").unwrap();
+        assert_eq!(n1, "Alarms");
+        assert_eq!(s1, 4096);
+        assert!(d1);
+        let (n2, _, _, d2) = parse_stat_line("2048|1740000000|81a4|a|b 文件.txt").unwrap();
+        assert_eq!(n2, "a|b 文件.txt");
+        assert!(!d2);
+        let (_, _, _, dl) = parse_stat_line("0|1740000000|a1ff|link").unwrap();
+        assert!(!dl);
+    }
+
+    #[test]
     fn test_parse_stat() {
         let (name, size, mtime, is_dir) = parse_stat_line("12288|1740000000|d|./2000-2009华语100").unwrap();
         assert_eq!(name, "./2000-2009华语100");
@@ -690,6 +714,25 @@ mod tests {
         let f = parse_media_row(s).unwrap();
         assert_eq!(f.name, "歌, 曲.flac");
         assert_eq!(f.duration_ms, Some(245123));
+    }
+
+    #[test]
+    fn test_parse_media_row_prefers_datetaken() {
+        let s = "Row: 3 _data=/sdcard/DCIM/a.jpg, _size=1024, date_modified=1791462666, datetaken=1748000000123";
+        let f = parse_media_row(s).unwrap();
+        assert_eq!(f.mtime_secs, 1748000000);
+        let s2 = "Row: 4 _data=/sdcard/DCIM/b.jpg, datetaken=1748000000123, date_modified=1791462666, _size=1024";
+        let f2 = parse_media_row(s2).unwrap();
+        assert_eq!(f2.mtime_secs, 1748000000);
+        assert_eq!(f2.size, 1024);
+    }
+
+    #[test]
+    fn test_parse_media_row_datetaken_fallback() {
+        let null_row = "Row: 5 _data=/sdcard/Pictures/c.jpg, _size=99, date_modified=1791462666, datetaken=NULL";
+        assert_eq!(parse_media_row(null_row).unwrap().mtime_secs, 1791462666);
+        let zero_row = "Row: 6 _data=/sdcard/Pictures/d.jpg, _size=99, date_modified=1791462666, datetaken=0";
+        assert_eq!(parse_media_row(zero_row).unwrap().mtime_secs, 1791462666);
     }
 
     #[test]

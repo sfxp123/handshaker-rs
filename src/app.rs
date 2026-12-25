@@ -2,7 +2,7 @@ use crate::adb::{self, MediaKind, Runtime};
 use crate::mirror::{self, ControlCmd, MirrorConfig, MirrorEvent, MirrorSession};
 use crate::model::*;
 use crate::thumbs::{key_for, IconBank, ThumbManager};
-use crate::views::{self, ACCENT, BG_MAIN, BG_SIDEBAR, BG_TITLE, BORDER, TEXT_MAIN, TEXT_SUB};
+use crate::views::{self, ACCENT, ACCENT_BG, ACCENT_TEXT, BG_MAIN, BG_SIDEBAR, BG_TITLE, BORDER, TEXT_MAIN, TEXT_SUB};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand};
 use std::collections::{HashSet, VecDeque};
@@ -102,6 +102,9 @@ pub struct HandShakerApp {
     pub photo_tab: usize,
     pub photo_album_filter: Option<String>,
     pub photo_grid: f32,
+    pub timeline_scale: usize,
+    pub timeline_scope: Option<(i32, u32)>,
+    pub timeline_jump_to: Option<f32>,
     pub video_tab: usize,
     pub music_tab: usize,
     pub music_folder_filter: Option<String>,
@@ -244,7 +247,10 @@ impl HandShakerApp {
             photos_error: None,
             photo_tab: 0,
             photo_album_filter: None,
-            photo_grid: 148.0,
+            photo_grid: 168.0,
+            timeline_scale: 0,
+            timeline_scope: None,
+            timeline_jump_to: None,
             video_tab: 0,
             music_tab: 0,
             music_folder_filter: None,
@@ -331,11 +337,47 @@ impl HandShakerApp {
         style.visuals = egui::Visuals::light();
         style.visuals.panel_fill = BG_MAIN;
         style.visuals.window_fill = Color32::WHITE;
+        style.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(226, 229, 235));
+        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
+        style.visuals.faint_bg_color = Color32::from_rgb(246, 247, 250);
+        style.visuals.extreme_bg_color = Color32::from_rgb(247, 248, 250);
+        style.visuals.selection.bg_fill = ACCENT_BG;
+        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        style.visuals.hyperlink_color = ACCENT_TEXT;
+
+        let cr = egui::CornerRadius::same(8);
+        style.visuals.widgets.noninteractive.corner_radius = cr;
         style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(243, 243, 239);
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-        style.visuals.selection.bg_fill = Color32::from_rgb(210, 228, 248);
-        style.spacing.item_spacing = Vec2::new(6.0, 6.0);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+
+        style.visuals.widgets.inactive.corner_radius = cr;
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(238, 241, 246);
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(220, 224, 231));
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+        style.visuals.widgets.inactive.expansion = 0.0;
+
+        style.visuals.widgets.hovered.corner_radius = cr;
+        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(255, 249, 235);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(255, 242, 214);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(242, 190, 92));
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+        style.visuals.widgets.hovered.expansion = 0.0;
+
+        style.visuals.widgets.active.corner_radius = cr;
+        style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(255, 240, 206);
+        style.visuals.widgets.active.bg_fill = Color32::from_rgb(248, 219, 152);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+        style.visuals.widgets.active.expansion = 0.0;
+
+        style.visuals.widgets.open.corner_radius = cr;
+        style.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(247, 248, 250);
+        style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_rgb(220, 224, 231));
+
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(11.0, 5.0);
         ctx.set_style(style);
     }
 
@@ -473,6 +515,9 @@ impl HandShakerApp {
             self.thumbs.cancel_pending();
             self.selected_files.clear();
             self.search_text.clear();
+            if cat == Category::Photo {
+                self.timeline_jump_to = Some(0.0);
+            }
             if cat == Category::File && self.file_entries.is_empty() && self.selected_serial.is_some() {
                 self.load_file_dir("/sdcard");
             }
@@ -1169,10 +1214,12 @@ impl HandShakerApp {
                 ui.horizontal(|ui| {
                     ui.set_height(24.0);
                     if self.selected_serial.is_some() {
-                        ui.label(RichText::new(format!("共 {} 张图片 · {} 个视频 · {} 首音乐", self.summary.photo_count, self.summary.video_count, self.summary.music_count)).size(11.5).color(TEXT_SUB));
+                        ui.painter().circle_filled(Pos2::new(ui.cursor().min.x + 5.0, ui.cursor().center().y), 3.5, Color32::from_rgb(76, 180, 96));
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(format!("{} 张图片 · {} 个视频 · {} 首音乐", self.summary.photo_count, self.summary.video_count, self.summary.music_count)).size(11.5).color(TEXT_SUB));
                         if !self.selected_files.is_empty() {
                             ui.separator();
-                            ui.label(RichText::new(format!("选中 {} 项", self.selected_files.len())).size(11.5).color(ACCENT));
+                            ui.label(RichText::new(format!("已选 {} 项", self.selected_files.len())).size(11.5).color(ACCENT_TEXT).strong());
                         }
                     }
                     if let Some(tp) = &self.transfer_progress {
@@ -1219,9 +1266,10 @@ impl HandShakerApp {
                     let is_home = self.category == Category::Home;
                     ui.painter().rect_filled(
                         card_rect,
-                        7,
-                        if is_home { Color32::WHITE } else if r.hovered() { Color32::from_rgb(243, 243, 239) } else { Color32::from_rgb(226, 226, 219) },
+                        12,
+                        if is_home || r.hovered() { Color32::WHITE } else { Color32::from_rgb(251, 251, 253) },
                     );
+                    ui.painter().rect_stroke(card_rect, 12, Stroke::new(1.0, if is_home { Color32::from_rgb(242, 200, 120) } else { BORDER }), egui::StrokeKind::Inside);
                     self.icons.paint(ui, "phone", Rect::from_center_size(card_rect.left_center() + Vec2::new(24.0, -4.0), Vec2::new(28.0, 52.0)));
                     ui.painter().text(card_rect.left_top() + Vec2::new(54.0, 14.0), egui::Align2::LEFT_TOP, &name, egui::FontId::proportional(14.0), TEXT_MAIN);
                     let batt_key = self.icons.battery_key(self.summary.battery_level);
@@ -1255,13 +1303,27 @@ impl HandShakerApp {
                     self.sidebar_item(ui, Category::App, "nav_apps", "应用", self.summary.app_count);
                     self.sidebar_item(ui, Category::Mirror, "nav_mirror", "实时投屏", 0);
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        ui.add_space(4.0);
-                        if ui.add(egui::Button::new(RichText::new("断开当前设备").size(12.0).color(TEXT_SUB)).fill(Color32::from_rgb(224, 224, 218)).stroke(Stroke::NONE).min_size(Vec2::new(188.0, 28.0))).clicked() {
-                            self.disconnect_current();
-                        }
-                        ui.label(RichText::new("● 手机端免安装模式").size(11.0).color(Color32::from_rgb(70, 150, 85)));
-                    });
+                    let sb_max = ui.max_rect();
+                    let sep_y = sb_max.bottom() - 80.0;
+                    ui.painter().line_segment(
+                        [Pos2::new(sb_max.left() + 12.0, sep_y), Pos2::new(sb_max.right() - 12.0, sep_y)],
+                        Stroke::new(1.0, BORDER),
+                    );
+                    ui.painter().circle_filled(Pos2::new(sb_max.left() + 22.0, sb_max.bottom() - 60.0), 3.5, Color32::from_rgb(76, 180, 96));
+                    ui.painter().text(
+                        Pos2::new(sb_max.left() + 31.0, sb_max.bottom() - 60.0),
+                        egui::Align2::LEFT_CENTER,
+                        "手机端免安装模式",
+                        egui::FontId::proportional(11.5),
+                        Color32::from_rgb(70, 150, 85),
+                    );
+                    let disc_rect = Rect::from_min_size(
+                        Pos2::new(sb_max.left() + 12.0, sb_max.bottom() - 40.0),
+                        Vec2::new(sb_max.width() - 24.0, 30.0),
+                    );
+                    if ui.put(disc_rect, egui::Button::new(RichText::new("断开当前设备").size(12.0).color(TEXT_SUB)).corner_radius(8)).clicked() {
+                        self.disconnect_current();
+                    }
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(24.0);
@@ -1279,15 +1341,18 @@ impl HandShakerApp {
         let rect = Rect::from_min_size(ui.cursor().min + Vec2::new(6.0, 0.0), Vec2::new(182.0, 38.0));
         let r = ui.interact(rect, egui::Id::new(("side_item", label)), Sense::click());
         let selected = self.category == cat;
-        let fill = if selected { Color32::WHITE } else if r.hovered() { Color32::from_rgb(243, 243, 238) } else { Color32::TRANSPARENT };
-        ui.painter().rect_filled(rect, 6, fill);
-        if selected {
-            ui.painter().rect_filled(Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 10.0), Vec2::new(3.0, 18.0)), 2, ACCENT);
-        }
+        let fill = if selected {
+            ACCENT_BG
+        } else if r.hovered() {
+            Color32::from_rgb(233, 235, 241)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, 9, fill);
         self.icons.paint(ui, icon, Rect::from_center_size(rect.left_center() + Vec2::new(22.0, 0.0), Vec2::new(22.0, 22.0)));
-        ui.painter().text(rect.left_top() + Vec2::new(40.0, 11.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(13.0), if selected { TEXT_MAIN } else { Color32::from_rgb(65, 65, 68) });
+        ui.painter().text(rect.left_top() + Vec2::new(40.0, 10.5), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(13.0), if selected { Color32::from_rgb(84, 56, 10) } else { Color32::from_rgb(58, 62, 70) });
         if count > 0 {
-            ui.painter().text(rect.right_top() + Vec2::new(-12.0, 12.0), egui::Align2::RIGHT_TOP, &count.to_string(), egui::FontId::proportional(10.5), TEXT_SUB);
+            ui.painter().text(rect.right_top() + Vec2::new(-12.0, 12.0), egui::Align2::RIGHT_TOP, &count.to_string(), egui::FontId::proportional(10.5), if selected { ACCENT_TEXT } else { TEXT_SUB });
         }
         if r.clicked() {
             self.select_category(cat);
@@ -1320,7 +1385,7 @@ impl HandShakerApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("无线 ADB:").size(13.0).color(TEXT_MAIN));
                         ui.add(egui::TextEdit::singleline(&mut self.wifi_input).desired_width(190.0).hint_text("IP:端口，如 192.168.1.5:5555"));
-                        if ui.add(egui::Button::new(RichText::new("连接").color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(72.0, 28.0))).clicked() {
+                        if ui.add(egui::Button::new(RichText::new("连接").color(Color32::from_rgb(58, 40, 4)).strong()).fill(ACCENT).stroke(Stroke::NONE).corner_radius(7).min_size(Vec2::new(74.0, 30.0))).clicked() {
                             do_connect_wifi = true;
                         }
                     });
@@ -1394,7 +1459,7 @@ impl HandShakerApp {
                         ui.add_space(48.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new("HandShaker Rust · 第三方实验版").size(16.0).strong());
-                            ui.label(RichText::new("版本 0.1.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
+                            ui.label(RichText::new("版本 0.2.0 · 纯 Rust 桌面实现").size(12.0).color(TEXT_SUB));
                         });
                     });
                     ui.separator();
@@ -1607,37 +1672,51 @@ impl HandShakerApp {
             next = true;
         }
 
-        egui::Window::new("图片预览")
+        let short_name = info.0.rsplit('/').next().unwrap_or(&info.0).to_string();
+        egui::Window::new("预览大图")
+            .title_bar(false)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(760.0, 640.0))
+            .default_size(Vec2::new(960.0, 740.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(226, 229, 235)))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}   ({}/{})", info.0, info.1, info.2)).size(12.0).color(TEXT_SUB));
+                    ui.set_height(32.0);
+                    ui.label(RichText::new(&short_name).size(14.5).color(TEXT_MAIN).strong());
+                    ui.label(RichText::new(format!("{}/{}", info.1, info.2)).size(12.5).color(ACCENT_TEXT).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("下一张 →").clicked() { next = true; }
-                        if ui.button("← 上一张").clicked() { prev = true; }
-                        if ui.button("关闭").clicked() { close = true; }
-                        if ui.button("导出此图").clicked() {
+                        if ui.button("关闭 Esc").clicked() { close = true; }
+                        if ui.button("导出到电脑").clicked() {
                             let f = self.photos.iter().find(|f| f.path == info.0).cloned();
                             if let Some(f) = f { self.export_files(vec![f]); }
                         }
+                        if ui.button("下一张 ›").clicked() { next = true; }
+                        if ui.button("‹ 上一张").clicked() { prev = true; }
                     });
                 });
-                ui.separator();
-                let avail = ui.available_size() - Vec2::new(0.0, 6.0);
-                let (rect, _) = ui.allocate_exact_size(avail.max(Vec2::new(200.0, 200.0)), Sense::hover());
-                ui.painter().rect_filled(rect, 4, Color32::from_rgb(28, 28, 30));
+                ui.add_space(8.0);
+                let avail = (ui.available_size() - Vec2::new(0.0, 22.0)).max(Vec2::new(240.0, 200.0));
+                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                ui.painter().rect_filled(rect, 10, Color32::from_rgb(22, 23, 27));
+                let pad = rect.shrink(10.0);
                 if let Some((id, sz)) = tex_id {
-                    let scale = (rect.width() / sz.x).min(rect.height() / sz.y);
-                    let dst = Rect::from_center_size(rect.center(), sz * scale);
+                    let scale = (pad.width() / sz.x).min(pad.height() / sz.y);
+                    let dst = Rect::from_center_size(pad.center(), sz * scale);
                     ui.painter().image(id, dst, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 } else if info.3 {
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "正在从手机加载原图...", egui::FontId::proportional(14.0), Color32::WHITE);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "正在从手机加载原图...", egui::FontId::proportional(14.0), Color32::from_rgb(225, 228, 236));
                 } else if let Some(e) = info.4 {
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), Color32::from_rgb(255, 160, 120));
                 }
+                ui.allocate_rect(Rect::from_min_size(rect.left_bottom() + Vec2::new(0.0, 4.0), Vec2::new(rect.width(), 16.0)), Sense::hover());
+                ui.painter().text(Pos2::new(rect.center().x, rect.bottom() + 12.0), egui::Align2::CENTER_CENTER, "← / → 方向键切换 · Esc 关闭 · 点击上方按钮导出原图", egui::FontId::proportional(11.0), TEXT_SUB);
             });
 
         if prev {
